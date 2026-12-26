@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @dataclass(frozen=True)
 class Settings:
-  host: str = "0.0.0.0"
+  host: str = "127.0.0.1"
   port: int = 8820
   state_dir: Path = field(
     default_factory=lambda: Path.home() / ".local" / "state" / "voice-cockpit"
@@ -121,7 +121,7 @@ def load_settings() -> Settings:
     provider = "agy_helium"
 
   return Settings(
-    host=os.environ.get("VOICE_COCKPIT_HOST", "0.0.0.0").strip() or "0.0.0.0",
+    host=os.environ.get("VOICE_COCKPIT_HOST", "127.0.0.1").strip() or "127.0.0.1",
     port=int(os.environ.get("VOICE_COCKPIT_PORT", "8820") or "8820"),
     state_dir=state_dir,
     models_dir=models_dir,

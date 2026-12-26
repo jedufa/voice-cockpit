@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST="${VOICE_COCKPIT_HOST:-0.0.0.0}"
+HOST="${VOICE_COCKPIT_HOST:-127.0.0.1}"
 PORT="${VOICE_COCKPIT_PORT:-8820}"
 
 export PATH="${HOME}/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"

@@ -16,18 +16,7 @@ from urllib.request import urlopen
 
 from .state import VoiceStateStore
 
-OWNER_DEFAULT_EMAIL = "owner@example.com"
-DEFAULT_MAIL_STATUS_URL = "http://127.0.0.1:8765/api/manager/mail/status"
-DEFAULT_SEND_MAIL_BIN = "project-manager-send-mail"
-DEFAULT_PROJECTS_JSON = Path(".config/voice-cockpit/projects.json")
-SERVICE_PREFIXES = (
-  "voice-cockpit",
-  "agy-mobile",
-
-
-
-
-)
+SERVICE_PREFIXES = ("voice-cockpit", "agy-mobile")
 
 
 @dataclass(frozen=True)
@@ -137,7 +126,7 @@ class ScriptRegistry:
     self.register(
       ScriptSpec(
         name="disk_and_gpu",
-        description="Check free disk space on root and data2 plus GPU temperature and VRAM usage.",
+        description="Check free disk space and GPU temperature and VRAM usage.",
         safety_tier="safe",
         handler=_script_disk_and_gpu,
       )
@@ -161,7 +150,7 @@ class ScriptRegistry:
     self.register(
       ScriptSpec(
         name="send_email",
-        description="Send an email through project-manager-send-mail (Proton SMTP). Defaults 'myself' to owner@example.com.",
+        description="Send an email through the configured helper. The recipient 'myself' uses the configured default recipient.",
         safety_tier="hard_yn",
         handler=_script_send_email,
       )
@@ -234,10 +223,11 @@ def discover_repos(scan_root: Path, limit: int = 40) -> list[Path]:
 
 def _load_project_labels() -> dict[str, str]:
   labels: dict[str, str] = {}
-  if not DEFAULT_PROJECTS_JSON.is_file():
+  projects_file = os.environ.get("VOICE_PROJECTS_JSON", "").strip()
+  if not projects_file:
     return labels
   try:
-    data = json.loads(DEFAULT_PROJECTS_JSON.read_text(encoding="utf-8"))
+    data = json.loads(Path(projects_file).expanduser().read_text(encoding="utf-8"))
     for proj in data.get("projects") or []:
       if not isinstance(proj, dict):
         continue
@@ -328,20 +318,22 @@ def _read_mem_available_gb() -> tuple[float, float]:
 
 
 def _fetch_mail_status() -> dict[str, Any]:
-  url = os.environ.get("VOICE_MAIL_STATUS_URL", DEFAULT_MAIL_STATUS_URL).strip() or DEFAULT_MAIL_STATUS_URL
+  url = os.environ.get("VOICE_MAIL_STATUS_URL", "").strip()
+  if not url:
+    raise ValueError("Set VOICE_MAIL_STATUS_URL to enable mail status checks")
   with urlopen(url, timeout=4) as resp:
     return json.loads(resp.read().decode("utf-8"))
 
 
-def _resolve_email_recipient(raw_to: Any) -> str:
+def resolve_email_recipient(raw_to: Any) -> str:
   if isinstance(raw_to, list):
     items = [str(x).strip() for x in raw_to if str(x).strip()]
     if items:
-      return _resolve_email_recipient(items[0])
-    return OWNER_DEFAULT_EMAIL
+      return resolve_email_recipient(items[0])
+    return os.environ.get("VOICE_OWNER_EMAIL", "").strip()
   clean = str(raw_to or "").strip()
   if not clean or clean.lower() in {"me", "myself", "my mail", "owner", "self", "my email"}:
-    return OWNER_DEFAULT_EMAIL
+    return os.environ.get("VOICE_OWNER_EMAIL", "").strip()
   return clean
 
 
@@ -587,7 +579,11 @@ def _script_running_services(_args: dict[str, Any], _ctx: ScriptContext) -> Scri
 def _script_disk_and_gpu(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptResult:
   parts: list[str] = []
   details: dict[str, Any] = {}
-  for label, path in (("root", Path("/")), ("data2", Path("/data2"))):
+  paths = [("root", Path("/"))]
+  extra_path = os.environ.get("VOICE_EXTRA_DISK_PATH", "").strip()
+  if extra_path:
+    paths.append(("additional storage", Path(extra_path).expanduser()))
+  for label, path in paths:
     if not path.exists():
       continue
     usage = shutil.disk_usage(path)
@@ -677,7 +673,9 @@ def _script_mail_status(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptRes
 
 
 def _script_send_email(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
-  to_addr = _resolve_email_recipient(args.get("to"))
+  to_addr = resolve_email_recipient(args.get("to"))
+  if not to_addr:
+    return ScriptResult(ok=False, summary="Specify a recipient or configure a default email address.", details={})
   subject = str(args.get("subject") or "").strip()
   body = str(args.get("text") or args.get("body") or "").strip()
   use_last_inbox = bool(args.get("use_last_inbox", False))
@@ -708,9 +706,10 @@ def _script_send_email(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult
   ):
     return ScriptResult(ok=False, summary="Mail send refused: Proton SMTP is not ready.", details=st)
 
-  mail_bin = os.environ.get("VOICE_SEND_MAIL_BIN", DEFAULT_SEND_MAIL_BIN).strip() or DEFAULT_SEND_MAIL_BIN
-  if not Path(mail_bin).is_file():
-    return ScriptResult(ok=False, summary="Send mail helper script is missing in project-manager.", details={"bin": mail_bin})
+  mail_command = os.environ.get("VOICE_SEND_MAIL_BIN", "").strip()
+  mail_bin = shutil.which(os.path.expanduser(mail_command)) if mail_command else None
+  if not mail_bin:
+    return ScriptResult(ok=False, summary="Configure an executable send mail helper.", details={})
 
   cp = subprocess.run(
     [mail_bin, "--to", to_addr, "--subject", subject, "--text", body],

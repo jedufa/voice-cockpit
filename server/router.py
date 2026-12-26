@@ -19,7 +19,7 @@ import httpx
 
 from .config import Settings
 from .correction_log import CorrectionLog, extract_rule_from_utterance
-from .scripts_lane import OWNER_DEFAULT_EMAIL, ScriptRegistry, discover_active_repo_names
+from .scripts_lane import ScriptRegistry, discover_active_repo_names
 from .state import VoiceStateStore
 from .workers import find_agy_binary, terminate_process_group
 
@@ -628,7 +628,7 @@ class FrontDeskRouter:
       '- Use "lane":"direct" with "actions":[] and a concise natural "spoken_reply" for greetings ("is anyone there?"), quick questions, or clarifications — NEVER spawn a heavy Lane C worker for a greeting or simple chat.\n'
       '- Lane A phone control: {"type":"client_cmd","cmd":"stop|resume|next|repeat|seek|archive|play_item|defer_item|read_full|extend_session","delta_sec":-30,"item_id":null}\n'
       '- Lane B deterministic script: {"type":"script","name":"<script_name>","args":{}}\n'
-      f'- For send_email use args {{"to":"{OWNER_DEFAULT_EMAIL}","subject":"...","text":"...","use_last_inbox":false}}. Default owner email for "email myself" / "my mail" is {OWNER_DEFAULT_EMAIL}. Set use_last_inbox=true if user says "send me that / the last report".\n'
+      '- For send_email use args {"to":"myself","subject":"...","text":"...","use_last_inbox":false}. Use "myself" for the configured default recipient or an explicit address supplied by the user. Set use_last_inbox=true if user says "send me that / the last report".\n'
       '- For recent_commits use args {"repo":"<name>","limit":5}.\n'
       '- Lane C heavy terminal worker (ONLY for genuine multi-step coding, file editing, builds, or repo tasks): {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","resume_last":false}\n'
       '- Correction: {"type":"record_correction","rule":"concise rule"}\n'
@@ -674,7 +674,7 @@ class FrontDeskRouter:
       "think": False,
       "format": "json",
       "messages": self._build_router_prompt(transcript, state, relevant_rules),
-      # CRITICAL: force CPU-only (num_gpu=0) so we never evict other local models from GPU VRAM.
+      # Run on CPU to leave GPU memory available for other workloads.
       "options": {
         "num_gpu": 0,
         "num_ctx": 2048,
@@ -832,7 +832,7 @@ class FrontDeskRouter:
             "type": "script",
             "name": "send_email",
             "args": {
-              "to": OWNER_DEFAULT_EMAIL,
+              "to": "myself",
               "subject": "" if use_last else "Voice Cockpit Update",
               "text": "" if use_last else text,
               "use_last_inbox": use_last,

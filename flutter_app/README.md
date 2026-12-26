@@ -1,17 +1,19 @@
-# voice_cockpit
+# Voice Cockpit Android client
 
-A new Flutter project.
+A Flutter interface backed by a native Kotlin foreground service for microphone
+capture, headset controls, WebSocket streaming and audio playback.
 
-## Getting Started
+The default interface has Voice, Inbox and Settings. Enable Developer Mode in
+Settings for the full Cockpit and Diagnostics tabs.
 
-This project is a starting point for a Flutter application.
+See the [project overview](../README.md) and [setup guide](../docs/GETTING_STARTED.md)
+for the companion server, Android build and installation steps.
 
-A few resources to get you started if this is your first Flutter project:
+```bash
+flutter pub get
+flutter analyze
+flutter test
+```
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+[UI snapshots and regeneration](../docs/screenshots/README.md) use fake data;
+physical Android audio and Bluetooth behavior require device testing.

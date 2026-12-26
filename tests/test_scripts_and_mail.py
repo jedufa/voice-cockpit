@@ -11,12 +11,15 @@ from typing import Any
 import pytest
 
 from server.config import Settings
-from server.scripts_lane import OWNER_DEFAULT_EMAIL, ScriptContext, ScriptRegistry
+from server.scripts_lane import ScriptContext, ScriptRegistry
 from server.state import VoiceStateStore
 from server.stt import StreamingSttEngine
 from server.tts import StreamingTtsEngine
 from server.app import AppServices, create_app
 from fastapi.testclient import TestClient
+
+
+TEST_RECIPIENT = "owner@example.com"
 
 
 def _make_scripts(tmp_path: Path) -> tuple[ScriptRegistry, VoiceStateStore]:
@@ -123,6 +126,7 @@ def test_mail_status_and_send_email_mocked(tmp_path: Path, monkeypatch: pytest.M
   fake_bin.write_text("#!/usr/bin/env python3\nimport json; print(json.dumps({'ok': True, 'dry_run': False}))\n", encoding="utf-8")
   fake_bin.chmod(0o755)
   monkeypatch.setenv("VOICE_SEND_MAIL_BIN", str(fake_bin))
+  monkeypatch.setenv("VOICE_OWNER_EMAIL", TEST_RECIPIENT)
 
   monkeypatch.setattr(
     "server.scripts_lane._fetch_mail_status",
@@ -150,12 +154,13 @@ def test_mail_status_and_send_email_mocked(tmp_path: Path, monkeypatch: pytest.M
   monkeypatch.setattr(subprocess, "run", capture_run)
   send_res = scripts.execute("send_email", {"to": "myself", "use_last_inbox": True})
   assert send_res.ok is True
-  assert OWNER_DEFAULT_EMAIL in send_res.summary
-  assert OWNER_DEFAULT_EMAIL in captured_args
+  assert TEST_RECIPIENT in send_res.summary
+  assert TEST_RECIPIENT in captured_args
   assert "Full report body here." in captured_args
 
 
-def test_send_email_hard_yn_prompt_and_lane0_routes(tmp_path: Path) -> None:
+def test_send_email_hard_yn_prompt_and_lane0_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setenv("VOICE_OWNER_EMAIL", TEST_RECIPIENT)
   settings = Settings(
     state_dir=tmp_path / "state",
     models_dir=tmp_path / "models",
@@ -189,4 +194,4 @@ def test_send_email_hard_yn_prompt_and_lane0_routes(tmp_path: Path) -> None:
             got_prompt = obj["prompt_text"]
           if obj.get("type") == "turn_result":
             break
-      assert got_prompt == f"Send email to {OWNER_DEFAULT_EMAIL} with subject Voice Cockpit Update? Yes or no."
+      assert got_prompt == f"Send email to {TEST_RECIPIENT} with subject Voice Cockpit Update? Yes or no."

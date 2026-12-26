@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_PATH="${UNIT_DIR}/voice-cockpit.service"
-HOST="${VOICE_COCKPIT_HOST:-0.0.0.0}"
+HOST="${VOICE_COCKPIT_HOST:-127.0.0.1}"
 PORT="${VOICE_COCKPIT_PORT:-8820}"
 
 mkdir -p "${UNIT_DIR}"

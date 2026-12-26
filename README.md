@@ -1,9 +1,31 @@
-# voice-cockpit
+# Voice Cockpit
 
-Standalone prototype of an **eyes-free, hands-free personal voice terminal** pairing a thin Android Foreground Service client (Android phone) with a Single Brain home server on port **`8820`**.
+**Speak your mind. Keep your hands free.**
+
+A personal voice terminal for Android and your home server. Start a session,
+speak naturally, and hear replies through your headset. Longer jobs can finish
+in the background and leave a spoken briefing in your inbox, ready when you are.
+
+![Voice Cockpit: listening, inbox briefings, and voice settings](docs/screenshots/overview.png)
+
+*Actual Flutter UI snapshots with fictional demo data. This is a working prototype,
+not an app-store release; it needs a configured server and Android device.*
+
+- **A calm starting point.** One large Start button, with Voice, Inbox, and Settings.
+- **A conversation that keeps going.** Auto-listen after replies and adjustable silence detection.
+- **Results you can listen to later.** Inbox playback, rewind, skip, and archive controls.
+- **More detail when you want it.** Developer Mode exposes diagnostics and latency records.
+
+[Take a closer look](docs/SHARING.md) · [Set up your own instance](docs/GETTING_STARTED.md) · [Full-size snapshots](docs/screenshots/README.md)
+
+---
+
+## Technical overview
+
+Standalone prototype of an **eyes-free, hands-free personal voice terminal** pairing a thin Android Foreground Service client with a Single Brain home server on port **`8820`**.
 
 ## Architecture
-- **Zero-VRAM Server AI Stack** (leaves the GPU undisturbed for `other local models`):
+- **CPU speech recognition and synthesis**:
   - **Streaming CPU STT**: `sherpa-onnx` Zipformer English int8 transducer (`runtime/models/stt/`) with hotword boosting from `vocab.txt`
   - **Streaming CPU TTS**: `piper-tts` (`en_US-lessac-medium.onnx`) sentence-by-sentence streaming + pre-rendered `.wav` inbox briefings (HTTP Range seekable)
   - **Front-Desk Router**: Deterministic **Lane 0** fast-path (<5ms) + persistent warm `agy` **Helium instant** (`gemini-helium-low`, `stream-json`, no tools) with direct conversational reply lane and heuristic fallback
@@ -14,9 +36,13 @@ Standalone prototype of an **eyes-free, hands-free personal voice terminal** pai
   - **Voice Flight Recorder**: Rolling 24h per-stage latency telemetry (`stt_ms`, `router_ms`, `tts_first_ms`, `total_ms`)
 - **Android Thin Client** (`org.voicecockpit.app`):
   - Native Kotlin `VoiceCockpitService` (`foregroundServiceType="microphone|mediaPlayback"`) with `MediaSessionCompat`, `AudioFocusHelper`, 4 synthesized Hann-windowed cockpit cues, 1-second VPN ACK watchdog, `OfflineOutbox` auto-drain, 30-min rolling auto-shutdown, 90–120s long-pause prompt, 4-second reply window, and Phase 0 hardware spike suite.
-  - 4-tab Flutter shell: **Cockpit**, **Inbox**, **Diagnostics**, **Settings**.
+  - Simplified Mode: **Voice**, **Inbox**, **Settings**. Developer Mode adds **Cockpit** and **Diagnostics**.
 
 ## Quick Start
+
+The server listens on localhost by default. To connect a phone, bind it to a
+trusted LAN or VPN interface and follow the [setup guide](docs/GETTING_STARTED.md).
+The server has no application authentication. Keep its port off the public internet.
 
 ```bash
 # 1. Setup Python 3.12 env and download CPU STT/TTS models
@@ -28,8 +54,8 @@ Standalone prototype of an **eyes-free, hands-free personal voice terminal** pai
 # 3. Install & start systemd --user service on port 8820
 ./bin/install_service.sh
 
-# 4. Build & publish release APK to /update
-./bin/build_apk.sh
+# 4. Build the Android APK for your server
+VOICE_COCKPIT_SERVER_URL=http://YOUR_SERVER:8820 ./bin/build_apk.sh
 
 # 5. Replay test against live WebSocket server
 .venv/bin/python bin/replay_cli.py --url ws://127.0.0.1:8820/ws/voice --text "What is the server status?"
@@ -45,3 +71,10 @@ Open **`http://<your-vpn-ip>:8820/update`** on your phone to install or update t
 | `VOICE_ROUTER_PROVIDER` | `agy_helium` | `agy_helium`, `api`, `heuristic`, or `ollama` |
 | `VOICE_ROUTER_MODEL` | `gemini-helium-low` | Front-Desk AI model |
 | `VOICE_ROUTER_TIMEOUT_S` | `6.0` | Timeout before heuristic fallback |
+| `VOICE_COCKPIT_HOST` | `127.0.0.1` | Server bind address |
+| `VOICE_COCKPIT_SERVER_URL` | `http://localhost:8820` | Initial server URL in the Android build |
+| `VOICE_OWNER_EMAIL` | Unset | Default recipient for “email myself” |
+| `VOICE_MAIL_STATUS_URL` | Unset | Optional Project Manager mail status endpoint |
+| `VOICE_SEND_MAIL_BIN` | Unset | Optional executable mail helper |
+| `VOICE_PROJECTS_JSON` | Unset | Optional local project label registry |
+| `VOICE_EXTRA_DISK_PATH` | Unset | Optional additional filesystem to show in disk status |

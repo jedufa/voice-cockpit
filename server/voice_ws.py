@@ -15,7 +15,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from .config import Settings
 from .correction_log import CorrectionLog
 from .router import FrontDeskRouter, RouterDecision
-from .scripts_lane import ScriptRegistry
+from .scripts_lane import ScriptRegistry, resolve_email_recipient
 from .state import VoiceStateStore
 from .stt import StreamingSttEngine, SttStreamSession
 from .tts import StreamingTtsEngine
@@ -375,7 +375,11 @@ class VoiceWsHub:
           continue
         if spec.safety_tier == "hard_yn":
           if sname == "send_email":
-            to_addr = str(sargs.get("to") or "owner@example.com").strip()
+            to_addr = resolve_email_recipient(sargs.get("to"))
+            if not to_addr:
+              reply_parts.append("Specify a recipient or configure a default email address.")
+              continue
+            action = {**action, "args": {**sargs, "to": to_addr}}
             subj = str(sargs.get("subject") or "Voice Cockpit Update").strip()
             prompt_text = f"Send email to {to_addr} with subject {subj}? Yes or no."
           else:

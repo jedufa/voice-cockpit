@@ -8,9 +8,7 @@ dist/
 build/
 
 # Runtime & models
-runtime/models/
-runtime/artifacts/
-runtime/state/
+/runtime/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -32,3 +30,11 @@ flutter_app/android/app/release/
 # Misc
 .DS_Store
 .env
+
+.env.*
+!.env.example
+/AGENTS.md
+*.apk
+*.aab
+*.jks
+*.keystore

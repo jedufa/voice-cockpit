@@ -21,11 +21,7 @@ if [[ -z "${ANDROID_HOME:-}" && -d "${HOME}/.tooling/android-sdk" ]]; then
   export PATH="${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
 fi
 
-SERVER_URL="${VOICE_COCKPIT_SERVER_URL:-}"
-if [[ -z "${SERVER_URL}" ]]; then
-  LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-  SERVER_URL="http://${LAN_IP:-localhost}:${VOICE_COCKPIT_PORT:-8820}"
-fi
+SERVER_URL="${VOICE_COCKPIT_SERVER_URL:-http://localhost:${VOICE_COCKPIT_PORT:-8820}}"
 
 BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo dev)"
 
