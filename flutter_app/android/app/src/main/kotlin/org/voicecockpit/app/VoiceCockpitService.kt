@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class CockpitMode(val wireName: String) {
     IDLE("idle"),
@@ -55,6 +56,7 @@ class VoiceCockpitService : Service() {
         const val CHANNEL_ID = "voice_cockpit_session"
         const val NOTIF_ID = 8820
         const val ACTION_TOGGLE_CAPTURE = "org.voicecockpit.app.TOGGLE_CAPTURE"
+        const val ACTION_STOP_PLAYBACK = "org.voicecockpit.app.STOP_PLAYBACK"
         const val ACTION_STOP_SESSION = "org.voicecockpit.app.STOP_SESSION"
         private const val CAPTURE_SAMPLE_RATE = 16000
         private const val SESSION_WINDOW_MS = 30 * 60 * 1000L
@@ -96,6 +98,10 @@ class VoiceCockpitService : Service() {
     private var playbackSampleRate: Int = 22050
     private var playbackByteOffset: Int = 0
     private val playbackRunning = AtomicBoolean(false)
+    private val playbackGen = AtomicInteger(0)
+    private val playbackLock = Any()
+    @Volatile
+    private var streamStoppedByUser = false
     private var activePlaybackTrack: AudioTrack? = null
     private var streamPlaybackTrack: AudioTrack? = null
     private var streamSampleRate: Int = 22050
@@ -205,6 +211,7 @@ class VoiceCockpitService : Service() {
             ACTION_TOGGLE_CAPTURE -> {
                 if (recording.get()) stopCapture(send = true) else startCapture()
             }
+            ACTION_STOP_PLAYBACK -> stopPlayback()
             ACTION_STOP_SESSION -> stopSession()
         }
         return START_NOT_STICKY
@@ -464,25 +471,46 @@ class VoiceCockpitService : Service() {
         CockpitCues.fromWireName(name)?.let { CockpitCues.play(it) }
     }
 
+    private fun killAudioTrackImmediately(track: AudioTrack?) {
+        if (track == null) return
+        try {
+            track.pause()
+        } catch (_: Exception) {
+        }
+        try {
+            track.flush()
+        } catch (_: Exception) {
+        }
+        try {
+            track.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            track.release()
+        } catch (_: Exception) {
+        }
+    }
+
     fun stopPlayback() {
+        playbackGen.incrementAndGet()
         playbackRunning.set(false)
-        try {
-            activePlaybackTrack?.stop()
-            activePlaybackTrack?.release()
-        } catch (_: Exception) {
+        streamStoppedByUser = true
+        val activeToKill: AudioTrack?
+        val streamToKill: AudioTrack?
+        synchronized(playbackLock) {
+            activeToKill = activePlaybackTrack
+            activePlaybackTrack = null
+            streamToKill = streamPlaybackTrack
+            streamPlaybackTrack = null
         }
-        activePlaybackTrack = null
-        try {
-            streamPlaybackTrack?.stop()
-            streamPlaybackTrack?.release()
-        } catch (_: Exception) {
-        }
-        streamPlaybackTrack = null
+        killAudioTrackImmediately(activeToKill)
+        killAudioTrackImmediately(streamToKill)
         focusHelper.abandonFocus()
         if (mode == CockpitMode.PLAYING_BRIEFING) {
             setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
         }
-        updateMediaPlaybackState(PlaybackStateCompat.STATE_PAUSED)
+        updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
+        emitStateSnapshot("playback_stopped")
     }
 
     fun seekPlayback(deltaSec: Int) {
@@ -497,35 +525,50 @@ class VoiceCockpitService : Service() {
     fun playInboxAudio(itemId: String, audioUrl: String, headline: String) {
         stopCapture(send = false)
         stopPlayback()
+        val myGen = playbackGen.incrementAndGet()
         currentItemId = itemId
         setMode(CockpitMode.PLAYING_BRIEFING)
+        emitStateSnapshot("inbox_loading")
         updateMediaMetadata(headline)
         val fullUrl = if (audioUrl.startsWith("http")) audioUrl else "$serverUrl$audioUrl"
         Thread {
             try {
                 val req = Request.Builder().url(fullUrl).build()
                 httpClient.newCall(req).execute().use { resp ->
+                    if (playbackGen.get() != myGen) return@use
                     if (!resp.isSuccessful) {
-                        mainHandler.post { emitEvent("error", mapOf("message" to "Audio HTTP ${resp.code}")) }
+                        mainHandler.post {
+                            if (playbackGen.get() == myGen) {
+                                emitEvent("error", mapOf("message" to "Audio HTTP ${resp.code}"))
+                                setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+                                emitStateSnapshot("playback_error")
+                            }
+                        }
                         return@use
                     }
                     val wavBytes = resp.body?.bytes() ?: return@use
+                    if (playbackGen.get() != myGen) return@use
                     val parsed = parseWavPcm16(wavBytes) ?: return@use
+                    if (playbackGen.get() != myGen) return@use
                     playbackSampleRate = parsed.first
                     playbackAudioBytes = parsed.second
                     playbackByteOffset = 0
-                    startBytePlaybackLoop()
+                    startBytePlaybackLoop(myGen)
                 }
             } catch (exc: Exception) {
                 mainHandler.post {
-                    emitEvent("error", mapOf("message" to "Playback error: ${exc.message}"))
-                    setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+                    if (playbackGen.get() == myGen) {
+                        emitEvent("error", mapOf("message" to "Playback error: ${exc.message}"))
+                        setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+                        emitStateSnapshot("playback_error")
+                    }
                 }
             }
         }.start()
     }
 
-    private fun startBytePlaybackLoop() {
+    private fun startBytePlaybackLoop(myGen: Int) {
+        if (playbackGen.get() != myGen) return
         focusHelper.requestSpeechFocus(duckOthers = false)
         val minBuf = AudioTrack.getMinBufferSize(
             playbackSampleRate,
@@ -549,35 +592,62 @@ class VoiceCockpitService : Service() {
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        activePlaybackTrack = track
-        playbackRunning.set(true)
-        track.play()
-        mainHandler.post { updateMediaPlaybackState(PlaybackStateCompat.STATE_PLAYING) }
+        synchronized(playbackLock) {
+            if (playbackGen.get() != myGen) {
+                killAudioTrackImmediately(track)
+                return
+            }
+            activePlaybackTrack = track
+            playbackRunning.set(true)
+            track.play()
+        }
+        mainHandler.post {
+            updateMediaPlaybackState(PlaybackStateCompat.STATE_PLAYING)
+            emitStateSnapshot("playback_started")
+        }
 
         Thread {
             try {
-                while (playbackRunning.get() && playbackByteOffset < playbackAudioBytes.size) {
+                while (playbackRunning.get() && playbackGen.get() == myGen && playbackByteOffset < playbackAudioBytes.size) {
                     val remaining = playbackAudioBytes.size - playbackByteOffset
-                    val chunk = remaining.coerceAtMost(4096)
-                    val written = track.write(playbackAudioBytes, playbackByteOffset, chunk)
-                    if (written <= 0) break
+                    val chunk = remaining.coerceAtMost(2048)
+                    val written = synchronized(playbackLock) {
+                        if (playbackGen.get() != myGen || activePlaybackTrack !== track) {
+                            -1
+                        } else {
+                            track.write(playbackAudioBytes, playbackByteOffset, chunk, AudioTrack.WRITE_NON_BLOCKING)
+                        }
+                    }
+                    if (written < 0) break
+                    if (written == 0) {
+                        Thread.sleep(10L)
+                        continue
+                    }
                     playbackByteOffset += written
                 }
+            } catch (_: Exception) {
             } finally {
-                val finished = playbackRunning.getAndSet(false)
-                try {
-                    track.stop()
-                    track.release()
-                } catch (_: Exception) {
-                }
-                if (activePlaybackTrack === track) activePlaybackTrack = null
-                mainHandler.post {
-                    focusHelper.abandonFocus()
-                    if (finished && mode == CockpitMode.PLAYING_BRIEFING) {
-                        setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+                val shouldClean = synchronized(playbackLock) {
+                    if (activePlaybackTrack === track) {
+                        activePlaybackTrack = null
+                        true
+                    } else {
+                        false
                     }
-                    updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
-                    emitStateSnapshot("playback_done")
+                }
+                if (shouldClean) {
+                    playbackRunning.set(false)
+                    killAudioTrackImmediately(track)
+                }
+                mainHandler.post {
+                    if (playbackGen.get() == myGen) {
+                        focusHelper.abandonFocus()
+                        if (mode == CockpitMode.PLAYING_BRIEFING) {
+                            setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+                        }
+                        updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
+                        emitStateSnapshot("playback_done")
+                    }
                 }
             }
         }.start()
@@ -588,6 +658,8 @@ class VoiceCockpitService : Service() {
             closeMicAfterServerFinalize(null)
         }
         stopPlayback()
+        streamStoppedByUser = false
+        val myGen = playbackGen.incrementAndGet()
         streamSampleRate = sampleRate
         focusHelper.requestSpeechFocus(duckOthers = false)
         val minBuf = AudioTrack.getMinBufferSize(
@@ -612,44 +684,67 @@ class VoiceCockpitService : Service() {
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        streamPlaybackTrack = track
+        synchronized(playbackLock) {
+            if (playbackGen.get() != myGen) {
+                killAudioTrackImmediately(track)
+                return
+            }
+            streamPlaybackTrack = track
+            track.play()
+        }
         setMode(CockpitMode.PLAYING_BRIEFING)
-        track.play()
         updateMediaPlaybackState(PlaybackStateCompat.STATE_PLAYING)
+        emitStateSnapshot("tts_started")
     }
 
     private fun writeStreamTtsBytes(bytes: ByteArray) {
-        val track = streamPlaybackTrack ?: return
-        try {
-            track.write(bytes, 0, bytes.size)
-        } catch (_: Exception) {
+        if (streamStoppedByUser) return
+        synchronized(playbackLock) {
+            val track = streamPlaybackTrack ?: return
+            try {
+                track.write(bytes, 0, bytes.size)
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun finishStreamTts(openReplyWindowMs: Int = 0) {
-        val track = streamPlaybackTrack
-        streamPlaybackTrack = null
+        if (streamStoppedByUser) {
+            streamStoppedByUser = false
+            return
+        }
+        val myGen = playbackGen.get()
+        val track = synchronized(playbackLock) {
+            val t = streamPlaybackTrack
+            streamPlaybackTrack = null
+            t
+        }
         if (track != null) {
             Thread {
                 try {
-                    Thread.sleep(250)
-                    track.stop()
-                    track.release()
+                    Thread.sleep(200)
                 } catch (_: Exception) {
                 }
+                killAudioTrackImmediately(track)
                 mainHandler.post {
+                    if (streamStoppedByUser || playbackGen.get() != myGen) return@post
                     focusHelper.abandonFocus()
                     if (mode == CockpitMode.PLAYING_BRIEFING) {
                         setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
                     }
                     updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
+                    emitStateSnapshot("tts_done")
                     if (openReplyWindowMs > 0 && sessionActive) {
                         startCapture(isReplyWindow = true)
                     }
                 }
             }.start()
         } else if (openReplyWindowMs > 0 && sessionActive) {
-            mainHandler.post { startCapture(isReplyWindow = true) }
+            mainHandler.post {
+                if (!streamStoppedByUser && playbackGen.get() == myGen) {
+                    startCapture(isReplyWindow = true)
+                }
+            }
         }
     }
 
@@ -1014,6 +1109,10 @@ class VoiceCockpitService : Service() {
             this, 1, Intent(this, VoiceCockpitService::class.java).setAction(ACTION_TOGGLE_CAPTURE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stopPlayPi = PendingIntent.getService(
+            this, 3, Intent(this, VoiceCockpitService::class.java).setAction(ACTION_STOP_PLAYBACK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val stopPi = PendingIntent.getService(
             this, 2, Intent(this, VoiceCockpitService::class.java).setAction(ACTION_STOP_SESSION),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -1025,6 +1124,7 @@ class VoiceCockpitService : Service() {
             .setContentIntent(openPi)
             .setOngoing(true)
             .addAction(0, "Capture / Send", togglePi)
+            .addAction(0, "Stop Audio", stopPlayPi)
             .addAction(0, "Shut down", stopPi)
             .build()
     }

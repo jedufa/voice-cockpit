@@ -251,6 +251,20 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       appBar: AppBar(
         title: const Text('Voice Cockpit'),
         actions: [
+          if (_mode == 'playing')
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.redAccent,
+                  foregroundColor: Colors.white,
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => widget.bridge.stopPlayback(),
+                icon: const Icon(Icons.stop, size: 18),
+                label: const Text('Stop'),
+              ),
+            ),
           if (_loading)
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 12),
@@ -426,14 +440,24 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
               ),
               subtitle: _activeWorkerName.isEmpty ? Text(_inbox.last.taskName) : null,
               trailing: _activeWorkerName.isEmpty
-                  ? FilledButton.tonalIcon(
-                      onPressed: () {
-                        final item = _inbox.last;
-                        widget.bridge.playInboxAudio(item.id.toString(), item.audioUrl, item.headline);
-                      },
-                      icon: const Icon(Icons.play_arrow, size: 18),
-                      label: const Text('Play'),
-                    )
+                  ? (_mode == 'playing'
+                      ? FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.redAccent,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () => widget.bridge.stopPlayback(),
+                          icon: const Icon(Icons.stop, size: 18),
+                          label: const Text('Stop'),
+                        )
+                      : FilledButton.tonalIcon(
+                          onPressed: () {
+                            final item = _inbox.last;
+                            widget.bridge.playInboxAudio(item.id.toString(), item.audioUrl, item.headline);
+                          },
+                          icon: const Icon(Icons.play_arrow, size: 18),
+                          label: const Text('Play'),
+                        ))
                   : null,
             ),
           ),
@@ -569,6 +593,15 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                             ),
                             icon: const Icon(Icons.play_arrow),
                             label: const Text('Play'),
+                          ),
+                          FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.redAccent,
+                              foregroundColor: Colors.white,
+                            ),
+                            onPressed: () => widget.bridge.stopPlayback(),
+                            icon: const Icon(Icons.stop),
+                            label: const Text('Stop'),
                           ),
                           OutlinedButton.icon(
                             onPressed: () => widget.bridge.seekPlayback(-30),

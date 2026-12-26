@@ -170,4 +170,26 @@ void main() {
     await tester.pump();
     expect(bridge.calls, contains('opts:false:false'));
   });
+
+  testWidgets('global AppBar Stop button appears while playing and stops playback', (tester) async {
+    final bridge = FakeCockpitBridge();
+    await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.text('Stop'), findsNothing);
+
+    bridge._controller.add({
+      'type': 'state',
+      'sessionActive': true,
+      'wsConnected': true,
+      'mode': 'playing',
+    });
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump();
+
+    expect(find.text('Stop'), findsOneWidget);
+    await tester.tap(find.text('Stop'));
+    await tester.pump();
+    expect(bridge.calls, contains('stop'));
+  });
 }
