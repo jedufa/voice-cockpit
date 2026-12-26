@@ -117,8 +117,14 @@ class VoiceCockpitService : Service() {
     @Volatile
     var autoSendOnSilence: Boolean = true
     @Volatile
+    var silenceAutoSendSec: Int = 10
+    @Volatile
+    var handsFreeLoop: Boolean = true
+    @Volatile
     var allowSpeakerKnocks: Boolean = true
-    private val silenceAutoSendMs = 2200L
+    @Volatile
+    private var autoListenPausedByUser: Boolean = false
+    private var autoListenRunnable: Runnable? = null
 
     private val mediaLog = mutableListOf<String>()
     private val inboxQueue = mutableListOf<Map<String, Any?>>()
@@ -179,6 +185,7 @@ class VoiceCockpitService : Service() {
                         }
                     }
                 }
+                scheduleAutoListen(delayMs = 300L)
             },
             onDisconnected = { reason ->
                 emitEvent("ws_disconnected", mapOf("reason" to reason))
@@ -241,16 +248,53 @@ class VoiceCockpitService : Service() {
         emitStateSnapshot("url_changed")
     }
 
-    fun setCaptureOptions(autoSend: Boolean, allowSpeaker: Boolean) {
+    fun setCaptureOptions(
+        autoSend: Boolean,
+        silenceSec: Int,
+        handsFree: Boolean,
+        allowSpeaker: Boolean,
+    ) {
         autoSendOnSilence = autoSend
+        silenceAutoSendSec = silenceSec.coerceIn(2, 20)
+        handsFreeLoop = handsFree
         allowSpeakerKnocks = allowSpeaker
+        if (handsFree) {
+            autoListenPausedByUser = false
+        } else {
+            cancelAutoListen()
+        }
         pushPhoneState()
         emitStateSnapshot("options_changed")
+    }
+
+    private fun cancelAutoListen() {
+        autoListenRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoListenRunnable = null
+    }
+
+    private fun scheduleAutoListen(delayMs: Long) {
+        cancelAutoListen()
+        if (!handsFreeLoop || !sessionActive || autoListenPausedByUser) return
+        val r = Runnable {
+            autoListenRunnable = null
+            if (
+                handsFreeLoop &&
+                sessionActive &&
+                !autoListenPausedByUser &&
+                !recording.get() &&
+                mode == CockpitMode.ARMED_LISTENING
+            ) {
+                startCapture(isReplyWindow = false)
+            }
+        }
+        autoListenRunnable = r
+        mainHandler.postDelayed(r, delayMs)
     }
 
     fun startSession(url: String? = null) {
         if (!url.isNullOrBlank()) serverUrl = url.trim().trimEnd('/')
         sessionActive = true
+        autoListenPausedByUser = false
         lastInteractionMs = System.currentTimeMillis()
         sessionWindowMs = SESSION_WINDOW_MS
         promoteForeground()
@@ -266,6 +310,7 @@ class VoiceCockpitService : Service() {
 
     fun stopSession() {
         sessionActive = false
+        cancelAutoListen()
         stopCapture(send = false)
         stopPlayback()
         mainHandler.removeCallbacks(sessionCheckRunnable)
@@ -282,6 +327,10 @@ class VoiceCockpitService : Service() {
     fun startCapture(isReplyWindow: Boolean = false) {
         if (!sessionActive) {
             startSession()
+        }
+        cancelAutoListen()
+        if (!isReplyWindow) {
+            autoListenPausedByUser = false
         }
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -359,6 +408,7 @@ class VoiceCockpitService : Service() {
         Thread {
             val buf = ByteArray(3200) // 100ms at 16 kHz mono PCM16
             var heardSpeech = false
+            var speechFrames = 0
             try {
                 while (recording.get()) {
                     val read = recorder.read(buf, 0, buf.size)
@@ -366,10 +416,15 @@ class VoiceCockpitService : Service() {
                         val chunk = buf.copyOf(read)
                         offlineBuffer.write(chunk)
                         val now = System.currentTimeMillis()
-                        if (rmsEnergy(chunk) > 450.0) {
-                            heardSpeech = true
+                        if (rmsEnergy(chunk) > 550.0) {
+                            speechFrames += 1
+                            if (speechFrames >= 3) {
+                                heardSpeech = true
+                            }
                             lastVoiceActivityMs = now
                             longPausePrompted = false
+                        } else {
+                            speechFrames = 0
                         }
                         if (!offlineModeForCapture && socket.isConnected) {
                             if (!socket.sendBinary(chunk)) {
@@ -378,11 +433,12 @@ class VoiceCockpitService : Service() {
                         } else {
                             offlineModeForCapture = true
                         }
+                        val silenceLimitMs = silenceAutoSendSec.coerceIn(2, 20) * 1000L
                         if (
                             autoSendOnSilence &&
                             mode == CockpitMode.CAPTURING &&
                             heardSpeech &&
-                            (now - lastVoiceActivityMs) >= silenceAutoSendMs
+                            (now - lastVoiceActivityMs) >= silenceLimitMs
                         ) {
                             mainHandler.post {
                                 if (recording.get()) stopCapture(send = true)
@@ -419,6 +475,8 @@ class VoiceCockpitService : Service() {
         activeCaptureId = ""
 
         if (!send) {
+            autoListenPausedByUser = true
+            cancelAutoListen()
             if (socket.isConnected) {
                 socket.sendJson(JSONObject().put("type", "capture_cancel").put("capture_id", cid))
             }
@@ -492,6 +550,8 @@ class VoiceCockpitService : Service() {
     }
 
     fun stopPlayback() {
+        autoListenPausedByUser = true
+        cancelAutoListen()
         playbackGen.incrementAndGet()
         playbackRunning.set(false)
         streamStoppedByUser = true
@@ -647,6 +707,9 @@ class VoiceCockpitService : Service() {
                         }
                         updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
                         emitStateSnapshot("playback_done")
+                        if (!streamStoppedByUser) {
+                            scheduleAutoListen(delayMs = 450L)
+                        }
                     }
                 }
             }
@@ -736,6 +799,8 @@ class VoiceCockpitService : Service() {
                     emitStateSnapshot("tts_done")
                     if (openReplyWindowMs > 0 && sessionActive) {
                         startCapture(isReplyWindow = true)
+                    } else if (handsFreeLoop && sessionActive && !autoListenPausedByUser && !streamStoppedByUser) {
+                        scheduleAutoListen(delayMs = 450L)
                     }
                 }
             }.start()
@@ -745,6 +810,8 @@ class VoiceCockpitService : Service() {
                     startCapture(isReplyWindow = true)
                 }
             }
+        } else if (handsFreeLoop && sessionActive && !autoListenPausedByUser && !streamStoppedByUser) {
+            mainHandler.post { scheduleAutoListen(delayMs = 450L) }
         }
     }
 
@@ -821,16 +888,20 @@ class VoiceCockpitService : Service() {
             }
             "turn_result" -> {
                 lastInteractionMs = System.currentTimeMillis()
+                val replyText = obj.optString("spoken_reply")
                 emitEvent(
                     "turn_result",
                     mapOf(
                         "transcript" to obj.optString("transcript"),
-                        "reply" to obj.optString("spoken_reply"),
+                        "reply" to replyText,
                         "lane" to obj.optJSONObject("decision")?.optString("lane").orEmpty(),
                         "totalMs" to obj.optJSONObject("latencies")?.optDouble("total_ms", 0.0),
                     ),
                 )
                 emitStateSnapshot("turn_result")
+                if (replyText.isBlank()) {
+                    scheduleAutoListen(delayMs = 600L)
+                }
             }
         }
     }
@@ -1061,6 +1132,8 @@ class VoiceCockpitService : Service() {
                 "serverUrl" to serverUrl,
                 "sessionWindowMin" to (sessionWindowMs / 60000L),
                 "autoSendOnSilence" to autoSendOnSilence,
+                "silenceAutoSendSec" to silenceAutoSendSec,
+                "handsFreeLoop" to handsFreeLoop,
                 "allowSpeakerKnocks" to allowSpeakerKnocks,
             ),
         )

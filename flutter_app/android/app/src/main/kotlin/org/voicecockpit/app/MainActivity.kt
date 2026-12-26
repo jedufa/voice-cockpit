@@ -157,8 +157,15 @@ class MainActivity : FlutterActivity() {
                 }
                 "setCaptureOptions" -> {
                     val autoSend = call.argument<Boolean>("autoSendOnSilence") ?: true
+                    val silenceSec = call.argument<Int>("silenceAutoSendSec") ?: 10
+                    val handsFree = call.argument<Boolean>("handsFreeLoop") ?: true
                     val allowSpeaker = call.argument<Boolean>("allowSpeakerKnocks") ?: true
-                    svc?.setCaptureOptions(autoSend = autoSend, allowSpeaker = allowSpeaker)
+                    svc?.setCaptureOptions(
+                        autoSend = autoSend,
+                        silenceSec = silenceSec,
+                        handsFree = handsFree,
+                        allowSpeaker = allowSpeaker,
+                    )
                     result.success(true)
                 }
                 "runAudioRouteSpike" -> {

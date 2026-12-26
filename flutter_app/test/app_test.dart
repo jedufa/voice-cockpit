@@ -1,10 +1,34 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:voice_cockpit/api_client.dart';
 import 'package:voice_cockpit/cockpit_bridge.dart';
+import 'package:voice_cockpit/cockpit_screen.dart';
 import 'package:voice_cockpit/main.dart';
 import 'package:voice_cockpit/models.dart';
+
+class FakeApiClient extends CockpitApiClient {
+  FakeApiClient({this.manifest}) : super(baseUrl: 'http://127.0.0.1:8820');
+
+  final ApkManifestInfo? manifest;
+
+  @override
+  Future<CockpitHealth> checkHealth() async => const CockpitHealth(ok: true, sttEngine: 'stub', ttsEngine: 'stub', routerProvider: 'agy_helium');
+
+  @override
+  Future<List<InboxItem>> fetchInbox({bool includeArchived = false}) async => const [];
+
+  @override
+  Future<List<FlightRecord>> fetchFlightRecorder() async => const [];
+
+  @override
+  Future<CorrectionsSnapshot> fetchCorrections() async => const CorrectionsSnapshot(vocabText: '', rulesMarkdown: '', rulesCount: 0, vocabCount: 0);
+
+  @override
+  Future<ApkManifestInfo?> fetchApkManifest() async => manifest;
+}
 
 class FakeCockpitBridge implements CockpitBridge {
   final _controller = StreamController<Map<String, Object?>>.broadcast();
@@ -50,8 +74,10 @@ class FakeCockpitBridge implements CockpitBridge {
   @override
   Future<void> setCaptureOptions({
     required bool autoSendOnSilence,
+    required int silenceAutoSendSec,
+    required bool handsFreeLoop,
     required bool allowSpeakerKnocks,
-  }) async => calls.add('opts:$autoSendOnSilence:$allowSpeakerKnocks');
+  }) async => calls.add('opts:$autoSendOnSilence:$silenceAutoSendSec:$handsFreeLoop:$allowSpeakerKnocks');
 
   @override
   Future<void> setServerUrl(String serverUrl) async => calls.add('url:$serverUrl');
@@ -102,7 +128,12 @@ void main() {
     await tester.pump();
     expect(bridge.calls, contains('session:start'));
 
-    await tester.ensureVisible(find.text('Rising Chime'));
+    await tester.scrollUntilVisible(
+      find.text('Rising Chime'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.drag(find.byType(ListView).first, const Offset(0, -180));
     await tester.pump();
     await tester.tap(find.text('Rising Chime'));
     await tester.pump();
@@ -159,16 +190,45 @@ void main() {
     await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
     await tester.pump(const Duration(milliseconds: 200));
 
-    expect(find.text('Auto-send on silence (2.2s)'), findsOneWidget);
+    expect(find.text('Hands-free auto-listen'), findsOneWidget);
+    expect(find.text('Auto-send on silence (10s)'), findsOneWidget);
+    expect(find.byKey(const Key('silence-timeout-slider')), findsOneWidget);
     expect(find.text('Announce on speaker'), findsOneWidget);
 
-    await tester.tap(find.text('Auto-send on silence (2.2s)'));
+    await tester.tap(find.text('Auto-send on silence (10s)'));
     await tester.pump();
-    expect(bridge.calls, contains('opts:false:true'));
+    expect(bridge.calls, contains('opts:false:10:true:true'));
 
     await tester.tap(find.text('Announce on speaker'));
     await tester.pump();
-    expect(bridge.calls, contains('opts:false:false'));
+    expect(bridge.calls, contains('opts:false:10:true:false'));
+  });
+
+  testWidgets('APK update light and plain-English ? User Guide appear cleanly', (tester) async {
+    final bridge = FakeCockpitBridge();
+    final api = FakeApiClient(
+      manifest: const ApkManifestInfo(available: true, buildId: 'newer-build-999'),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CockpitHomeScreen(bridge: bridge, apiClient: api),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Glowing APK update light visible on AppBar!
+    expect(find.byKey(const Key('apk-update-light')), findsOneWidget);
+    expect(find.byKey(const Key('connection-dot')), findsOneWidget);
+
+    // Open Settings tab and tap ? User Guide button.
+    await tester.tap(find.text('Settings'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('APK Update Available'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('settings-guide-button')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Quick User Guide'), findsWidgets);
+    expect(find.text('1. Getting Started'), findsOneWidget);
+    expect(find.text('2. Key Phrases'), findsOneWidget);
   });
 
   testWidgets('global AppBar Stop button appears while playing and stops playback', (tester) async {

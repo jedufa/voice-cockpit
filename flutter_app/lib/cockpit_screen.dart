@@ -31,10 +31,12 @@ class CockpitHomeScreen extends StatefulWidget {
   State<CockpitHomeScreen> createState() => _CockpitHomeScreenState();
 }
 
-class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
+class _CockpitHomeScreenState extends State<CockpitHomeScreen>
+    with WidgetsBindingObserver {
   int _tab = 0;
   late CockpitApiClient _api;
   StreamSubscription<Map<String, Object?>>? _sub;
+  Timer? _manifestTimer;
 
   final _urlCtrl = TextEditingController(text: kDefaultServerUrl);
   final _cmdCtrl = TextEditingController();
@@ -51,7 +53,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   bool _sessionActive = false;
   bool _wsConnected = false;
   bool _headsetConnected = false;
+  bool _handsFreeLoop = true;
   bool _autoSendOnSilence = true;
+  int _silenceAutoSendSec = 10;
   bool _allowSpeakerKnocks = true;
   String _mode = 'idle';
   int _outboxCount = 0;
@@ -72,9 +76,43 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _api = widget.apiClient ?? CockpitApiClient(baseUrl: kDefaultServerUrl);
     _sub = widget.bridge.events.listen(_handleBridgeEvent);
+    _manifestTimer = Timer.periodic(
+      const Duration(seconds: 60),
+      (_) => unawaited(_refreshManifestOnly()),
+    );
     unawaited(_initPrefsAndRefresh());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshManifestOnly());
+    }
+  }
+
+  Future<void> _refreshManifestOnly() async {
+    final manifest = await _api.fetchApkManifest();
+    if (!mounted || manifest == null) return;
+    setState(() => _manifest = manifest);
+  }
+
+  Future<void> _pushCaptureOptions() async {
+    await widget.bridge.setCaptureOptions(
+      autoSendOnSilence: _autoSendOnSilence,
+      silenceAutoSendSec: _silenceAutoSendSec,
+      handsFreeLoop: _handsFreeLoop,
+      allowSpeakerKnocks: _allowSpeakerKnocks,
+    );
+  }
+
+  Future<void> _openUpdatePage() async {
+    await launchUrl(
+      Uri.parse('${_api.baseUrl}/update'),
+      mode: LaunchMode.externalApplication,
+    );
   }
 
   Future<void> _initPrefsAndRefresh() async {
@@ -88,12 +126,11 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         entry.value.text = saved;
       }
     }
+    _handsFreeLoop = prefs.getBool('hands_free_loop') ?? true;
     _autoSendOnSilence = prefs.getBool('auto_send_on_silence') ?? true;
+    _silenceAutoSendSec = (prefs.getInt('silence_auto_send_sec') ?? 10).clamp(2, 20);
     _allowSpeakerKnocks = prefs.getBool('allow_speaker_knocks') ?? true;
-    await widget.bridge.setCaptureOptions(
-      autoSendOnSilence: _autoSendOnSilence,
-      allowSpeakerKnocks: _allowSpeakerKnocks,
-    );
+    await _pushCaptureOptions();
     await _refreshAll();
   }
 
@@ -225,6 +262,8 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _manifestTimer?.cancel();
     _sub?.cancel();
     _urlCtrl.dispose();
     _cmdCtrl.dispose();
@@ -265,6 +304,65 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                 label: const Text('Stop'),
               ),
             ),
+          if (_hasNewerApk)
+            IconButton(
+              key: const Key('apk-update-light'),
+              tooltip: 'APK update available — tap to install',
+              onPressed: _openUpdatePage,
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  const Icon(Icons.system_update, color: Color(0xFF34D399)),
+                  Positioned(
+                    right: -2,
+                    top: -2,
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF34D399),
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF34D399).withValues(alpha: 0.75),
+                            blurRadius: 6,
+                            spreadRadius: 1,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (_tab == 3)
+            IconButton(
+              key: const Key('appbar-guide-button'),
+              icon: const Icon(Icons.help_outline),
+              tooltip: 'Quick User Guide',
+              onPressed: _showUserGuideSheet,
+            ),
+          Tooltip(
+            message: _wsConnected
+                ? 'WebSocket live'
+                : (_health?.ok == true ? 'Server reachable (WS idle)' : 'Offline'),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: Center(
+                child: Container(
+                  key: const Key('connection-dot'),
+                  width: 9,
+                  height: 9,
+                  decoration: BoxDecoration(
+                    color: _wsConnected
+                        ? const Color(0xFF34D399)
+                        : (_health?.ok == true ? Colors.amberAccent : Colors.redAccent),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+            ),
+          ),
           if (_loading)
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 12),
@@ -394,19 +492,45 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Auto-send on silence (2.2s)'),
-                  subtitle: const Text('Hands-free send after pause; turn off for Think mode with "send it"'),
+                  title: const Text('Hands-free auto-listen'),
+                  subtitle: const Text('Starts listening when armed and after each reply — no Capture tap needed'),
+                  value: _handsFreeLoop,
+                  onChanged: (val) async {
+                    setState(() => _handsFreeLoop = val);
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setBool('hands_free_loop', val);
+                    await _pushCaptureOptions();
+                  },
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('Auto-send on silence (${_silenceAutoSendSec}s)'),
+                  subtitle: const Text('Sends automatically after a pause; turn off for Think mode with "send it"'),
                   value: _autoSendOnSilence,
                   onChanged: (val) async {
                     setState(() => _autoSendOnSilence = val);
                     final prefs = await SharedPreferences.getInstance();
                     await prefs.setBool('auto_send_on_silence', val);
-                    await widget.bridge.setCaptureOptions(
-                      autoSendOnSilence: _autoSendOnSilence,
-                      allowSpeakerKnocks: _allowSpeakerKnocks,
-                    );
+                    await _pushCaptureOptions();
                   },
                 ),
+                if (_autoSendOnSilence)
+                  Slider(
+                    key: const Key('silence-timeout-slider'),
+                    min: 2,
+                    max: 20,
+                    divisions: 18,
+                    label: '${_silenceAutoSendSec}s',
+                    value: _silenceAutoSendSec.toDouble(),
+                    onChanged: (v) => setState(() => _silenceAutoSendSec = v.round()),
+                    onChangeEnd: (v) async {
+                      final secs = v.round();
+                      final prefs = await SharedPreferences.getInstance();
+                      await prefs.setInt('silence_auto_send_sec', secs);
+                      await _pushCaptureOptions();
+                    },
+                  ),
                 SwitchListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,
@@ -417,10 +541,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                     setState(() => _allowSpeakerKnocks = val);
                     final prefs = await SharedPreferences.getInstance();
                     await prefs.setBool('allow_speaker_knocks', val);
-                    await widget.bridge.setCaptureOptions(
-                      autoSendOnSilence: _autoSendOnSilence,
-                      allowSpeakerKnocks: _allowSpeakerKnocks,
-                    );
+                    await _pushCaptureOptions();
                   },
                 ),
               ],
@@ -711,18 +832,116 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
     );
   }
 
+  void _showUserGuideSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.78,
+        minChildSize: 0.45,
+        maxChildSize: 0.94,
+        builder: (_, scrollCtrl) => ListView(
+          controller: scrollCtrl,
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+          children: const [
+            Text('Quick User Guide', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+            SizedBox(height: 6),
+            Text('Simple plain-English cheat sheet for eyes-free use.'),
+            SizedBox(height: 16),
+            Text('1. Getting Started', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            SizedBox(height: 4),
+            Text(
+              '• Tap "Arm Voice Session" once.\n'
+              '• With Hands-free auto-listen ON, just start talking — no Capture tap needed.\n'
+              '• Pause for 10 seconds (adjustable slider) or say "send it" to send.\n'
+              '• Tapping Stop or Cancel pauses auto-listening until you tap Capture or your earbud.',
+            ),
+            SizedBox(height: 14),
+            Text('2. Key Phrases', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            SizedBox(height: 4),
+            Text(
+              '• "send it" — finish and send right away\n'
+              '• "cancel it" / "never mind" — throw away what you just said\n'
+              '• "stop" / "pause" — stop talking right now\n'
+              '• "next" / "skip" — jump to the next inbox item\n'
+              '• "archive" — clear the current inbox item\n'
+              '• "rewind 30 seconds" — go back in playback\n'
+              '• "what\'s waiting?" — hear a quick inbox summary',
+            ),
+            SizedBox(height: 14),
+            Text('3. Fast Built-In Commands', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            SizedBox(height: 4),
+            Text(
+              '• "Email myself the last report" — sends via Project Manager Proton SMTP (always asks Yes/No first!)\n'
+              '• "What repos am I working on?" — lists most active/dirty repos\n'
+              '• "Git status" / "Recent commits" — checks repo changes\n'
+              '• "Server status" / "Disk and GPU" — quick health check\n'
+              '• "Running services" / "Worker status" / "AGY quota"\n'
+              '• "Mail status" — verifies Proton SMTP is ready',
+            ),
+            SizedBox(height: 14),
+            Text('4. The 4 Sound Cues', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            SizedBox(height: 4),
+            Text(
+              '• Rising chime — heard you and sent it (or confirmed)\n'
+              '• Soft knock — a background job finished and is waiting\n'
+              '• Soft tick — still holding the line while you think\n'
+              '• Low double-beep — offline, error, or needs a Yes/No answer',
+            ),
+            SizedBox(height: 14),
+            Text('5. Teach It (No Retraining)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            SizedBox(height: 4),
+            Text(
+              '• "No, next time always..." — saves a plain-English rule immediately\n'
+              '• "Add word <name>" — adds a project or contact name for better speech recognition',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildSettingsTab() {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (_hasNewerApk)
+          Card(
+            color: const Color(0xFF0E2F24),
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ListTile(
+              leading: const Icon(Icons.system_update, color: Color(0xFF34D399)),
+              title: const Text('APK Update Available', style: TextStyle(fontWeight: FontWeight.bold)),
+              subtitle: Text('New build ${_manifest!.buildId} ready to install'),
+              trailing: FilledButton(
+                onPressed: _openUpdatePage,
+                child: const Text('Update'),
+              ),
+            ),
+          ),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Server & OTA Update', style: TextStyle(fontWeight: FontWeight.bold)),
-                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Server & OTA Update', style: TextStyle(fontWeight: FontWeight.bold)),
+                    ),
+                    IconButton(
+                      key: const Key('settings-guide-button'),
+                      icon: const Icon(Icons.help_outline),
+                      tooltip: 'Quick User Guide',
+                      onPressed: _showUserGuideSheet,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
                 TextField(
                   controller: _urlCtrl,
                   decoration: const InputDecoration(
@@ -741,14 +960,21 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                   children: [
                     FilledButton(onPressed: _saveSettings, child: const Text('Save')),
                     OutlinedButton.icon(
-                      onPressed: () => launchUrl(
-                        Uri.parse('${_api.baseUrl}/update'),
-                        mode: LaunchMode.externalApplication,
-                      ),
+                      onPressed: _openUpdatePage,
                       icon: const Icon(Icons.system_update),
                       label: const Text('Open /update'),
                     ),
                   ],
+                ),
+                const SizedBox(height: 6),
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.menu_book_outlined),
+                  title: const Text('Quick User Guide'),
+                  subtitle: const Text('Key phrases, fast commands, and sound cues in plain English'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _showUserGuideSheet,
                 ),
               ],
             ),

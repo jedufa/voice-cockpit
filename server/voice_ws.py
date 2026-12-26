@@ -374,7 +374,12 @@ class VoiceWsHub:
           reply_parts.append(f"I don't have a script named {sname}.")
           continue
         if spec.safety_tier == "hard_yn":
-          prompt_text = f"Confirm {sname.replace('_', ' ')}? Yes or no."
+          if sname == "send_email":
+            to_addr = str(sargs.get("to") or "owner@example.com").strip()
+            subj = str(sargs.get("subject") or "Voice Cockpit Update").strip()
+            prompt_text = f"Send email to {to_addr} with subject {subj}? Yes or no."
+          else:
+            prompt_text = f"Confirm {sname.replace('_', ' ')}? Yes or no."
           conf = self.store.create_confirmation(
             task_name=sname,
             action=action,

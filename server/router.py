@@ -19,7 +19,7 @@ import httpx
 
 from .config import Settings
 from .correction_log import CorrectionLog, extract_rule_from_utterance
-from .scripts_lane import ScriptRegistry
+from .scripts_lane import OWNER_DEFAULT_EMAIL, ScriptRegistry, discover_active_repo_names
 from .state import VoiceStateStore
 from .workers import find_agy_binary, terminate_process_group
 
@@ -543,6 +543,62 @@ class FrontDeskRouter:
         cue="",
         provider="lane0",
       )
+    if low in {
+      "active repos",
+      "my active repos",
+      "useful repos",
+      "what repos am i working on",
+      "what are my active repos",
+      "what repos are active",
+      "which repos am i working on",
+    }:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "active_repos", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
+    if low in {"mail status", "check mail status", "is email working", "email status"}:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "mail_status", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
+    if low in {"disk and gpu", "gpu status", "disk space", "check gpu", "check disk"}:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "disk_and_gpu", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
+    if low in {"running services", "check services", "services status", "service status"}:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "running_services", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
+    if low in {"agy quota", "check quota", "usage quota", "my quota"}:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "agy_quota", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
+    if low in {"worker status", "running workers", "any workers running", "check workers"}:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "worker_status", "args": {}}],
+        spoken_reply="",
+        cue="",
+        provider="lane0",
+      )
     if low in {"what time is it", "current time", "what's the time"}:
       return RouterDecision(
         lane="laneB",
@@ -562,6 +618,7 @@ class FrontDeskRouter:
     ctx = self.store.get_active_context()
     inbox_items = self.store.list_inbox_items(include_archived=False, limit=5)
     inbox_brief = [{"id": i["id"], "task": i["task_name"], "headline": i["headline"]} for i in inbox_items]
+    active_repo_names = discover_active_repo_names(self.settings.scan_root, limit=12)
     system = (
       "You are the ultra-fast Front-Desk Router for an eyes-free voice terminal. "
       "CRITICAL: Do NOT call any tools, do NOT inspect files, and do NOT write code. "
@@ -571,9 +628,12 @@ class FrontDeskRouter:
       '- Use "lane":"direct" with "actions":[] and a concise natural "spoken_reply" for greetings ("is anyone there?"), quick questions, or clarifications — NEVER spawn a heavy Lane C worker for a greeting or simple chat.\n'
       '- Lane A phone control: {"type":"client_cmd","cmd":"stop|resume|next|repeat|seek|archive|play_item|defer_item|read_full|extend_session","delta_sec":-30,"item_id":null}\n'
       '- Lane B deterministic script: {"type":"script","name":"<script_name>","args":{}}\n'
+      f'- For send_email use args {{"to":"{OWNER_DEFAULT_EMAIL}","subject":"...","text":"...","use_last_inbox":false}}. Default owner email for "email myself" / "my mail" is {OWNER_DEFAULT_EMAIL}. Set use_last_inbox=true if user says "send me that / the last report".\n'
+      '- For recent_commits use args {"repo":"<name>","limit":5}.\n'
       '- Lane C heavy terminal worker (ONLY for genuine multi-step coding, file editing, builds, or repo tasks): {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","resume_last":false}\n'
       '- Correction: {"type":"record_correction","rule":"concise rule"}\n'
       "You may emit multiple actions for compound commands (e.g. archive + spawn_worker).\n"
+      f"Active repos: {json.dumps(active_repo_names)}\n"
       f"Available scripts: {json.dumps(self.scripts.catalog())}\n"
       f"Correction rules: {json.dumps(relevant_rules)}"
     )
@@ -754,7 +814,7 @@ class FrontDeskRouter:
           provider="heuristic",
         )
 
-    # Safety Gate demos (undo_5s and hard_yn).
+    # Safety Gate demos & real project-manager email script.
     if "deploy" in low and "staging" in low:
       return RouterDecision(
         lane="laneB",
@@ -763,7 +823,27 @@ class FrontDeskRouter:
         cue="",
         provider="heuristic",
       )
-    if any(w in low for w in ("delete ", "send email", "send external", "push to prod")):
+    if any(w in low for w in ("send email", "send an email", "email myself", "email me", "send me an email", "mail myself")):
+      use_last = any(w in low for w in ("report", "last", "latest", "inbox", "that", "summary"))
+      return RouterDecision(
+        lane="laneB",
+        actions=[
+          {
+            "type": "script",
+            "name": "send_email",
+            "args": {
+              "to": OWNER_DEFAULT_EMAIL,
+              "subject": "" if use_last else "Voice Cockpit Update",
+              "text": "" if use_last else text,
+              "use_last_inbox": use_last,
+            },
+          }
+        ],
+        spoken_reply="",
+        cue="",
+        provider="heuristic",
+      )
+    if any(w in low for w in ("delete ", "send external", "push to prod")):
       return RouterDecision(
         lane="laneB",
         actions=[{"type": "script", "name": "external_action_demo", "args": {"target": text}}],
@@ -773,6 +853,48 @@ class FrontDeskRouter:
       )
 
     # Lane B script matches.
+    if any(w in low for w in ("active repo", "working on", "useful repo")):
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "active_repos", "args": {}}],
+        provider="heuristic",
+      )
+    if "recent commit" in low or "latest commit" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "recent_commits", "args": {}}],
+        provider="heuristic",
+      )
+    if "mail status" in low or "email working" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "mail_status", "args": {}}],
+        provider="heuristic",
+      )
+    if "gpu" in low or "disk" in low or "vram" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "disk_and_gpu", "args": {}}],
+        provider="heuristic",
+      )
+    if "service" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "running_services", "args": {}}],
+        provider="heuristic",
+      )
+    if "quota" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "agy_quota", "args": {}}],
+        provider="heuristic",
+      )
+    if "worker" in low:
+      return RouterDecision(
+        lane="laneB",
+        actions=[{"type": "script", "name": "worker_status", "args": {}}],
+        provider="heuristic",
+      )
     if any(w in low for w in ("server status", "uptime", "cpu", "ram", "memory")):
       return RouterDecision(
         lane="laneB",

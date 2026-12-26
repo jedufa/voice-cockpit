@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
 
 from .state import VoiceStateStore
+
+OWNER_DEFAULT_EMAIL = "owner@example.com"
+DEFAULT_MAIL_STATUS_URL = "http://127.0.0.1:8765/api/manager/mail/status"
+DEFAULT_SEND_MAIL_BIN = "project-manager-send-mail"
+DEFAULT_PROJECTS_JSON = Path(".config/voice-cockpit/projects.json")
+SERVICE_PREFIXES = (
+  "voice-cockpit",
+  "agy-mobile",
+
+
+
+
+)
 
 
 @dataclass(frozen=True)
@@ -63,10 +80,26 @@ class ScriptRegistry:
     )
     self.register(
       ScriptSpec(
+        name="active_repos",
+        description="Rank repositories currently being worked on by dirty changes and latest commit time.",
+        safety_tier="safe",
+        handler=_script_active_repos,
+      )
+    )
+    self.register(
+      ScriptSpec(
         name="git_status_all",
         description="Check git branch and dirty file counts across repositories or one named repo.",
         safety_tier="safe",
         handler=_script_git_status,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="recent_commits",
+        description="Read the latest git commits for a named repo or the most recently active repo.",
+        safety_tier="safe",
+        handler=_script_recent_commits,
       )
     )
     self.register(
@@ -83,6 +116,54 @@ class ScriptRegistry:
         description="Summarize pending inbox items in one breath.",
         safety_tier="safe",
         handler=_script_inbox_summary,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="worker_status",
+        description="Summarize running workers and the latest finished or failed worker job.",
+        safety_tier="safe",
+        handler=_script_worker_status,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="running_services",
+        description="Check systemd user services for Voice Cockpit and AGY mobile.",
+        safety_tier="safe",
+        handler=_script_running_services,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="disk_and_gpu",
+        description="Check free disk space on root and data2 plus GPU temperature and VRAM usage.",
+        safety_tier="safe",
+        handler=_script_disk_and_gpu,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="agy_quota",
+        description="Check remaining account quota percentages via agy usage.",
+        safety_tier="safe",
+        handler=_script_agy_quota,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="mail_status",
+        description="Check Project Manager Proton SMTP mail status.",
+        safety_tier="safe",
+        handler=_script_mail_status,
+      )
+    )
+    self.register(
+      ScriptSpec(
+        name="send_email",
+        description="Send an email through project-manager-send-mail (Proton SMTP). Defaults 'myself' to owner@example.com.",
+        safety_tier="hard_yn",
+        handler=_script_send_email,
       )
     )
     self.register(
@@ -136,7 +217,7 @@ class ScriptRegistry:
       return ScriptResult(ok=False, summary=f"Script {name} failed: {exc}", details={"error": str(exc)})
 
 
-def discover_repos(scan_root: Path, limit: int = 30) -> list[Path]:
+def discover_repos(scan_root: Path, limit: int = 40) -> list[Path]:
   if not scan_root.is_dir():
     return []
   found: list[Path] = []
@@ -151,6 +232,87 @@ def discover_repos(scan_root: Path, limit: int = 30) -> list[Path]:
   return found
 
 
+def _load_project_labels() -> dict[str, str]:
+  labels: dict[str, str] = {}
+  if not DEFAULT_PROJECTS_JSON.is_file():
+    return labels
+  try:
+    data = json.loads(DEFAULT_PROJECTS_JSON.read_text(encoding="utf-8"))
+    for proj in data.get("projects") or []:
+      if not isinstance(proj, dict):
+        continue
+      root = str(proj.get("root") or "").strip()
+      name = str(proj.get("name") or "").strip()
+      slug = Path(root).name.lower() if root else str(proj.get("id") or "").lower()
+      if slug and name:
+        labels[slug] = name
+  except Exception:
+    pass
+  return labels
+
+
+def _inspect_repos_activity(scan_root: Path, limit: int = 40) -> list[dict[str, Any]]:
+  labels = _load_project_labels()
+  rows: list[dict[str, Any]] = []
+  for repo in discover_repos(scan_root, limit=limit):
+    try:
+      status_cp = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+      )
+      dirty_count = sum(1 for ln in status_cp.stdout.splitlines() if ln.strip())
+      branch_cp = subprocess.run(
+        ["git", "-C", str(repo), "branch", "--show-current"],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=False,
+      )
+      branch = branch_cp.stdout.strip() or "detached"
+      log_cp = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%ct|%cr|%s"],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=False,
+      )
+      commit_ts = 0
+      commit_rel = ""
+      commit_subj = ""
+      raw_log = log_cp.stdout.strip()
+      if raw_log and "|" in raw_log:
+        parts = raw_log.split("|", 2)
+        commit_ts = int(parts[0]) if parts[0].isdigit() else 0
+        commit_rel = parts[1].strip() if len(parts) > 1 else ""
+        commit_subj = parts[2].strip() if len(parts) > 2 else ""
+      rows.append(
+        {
+          "repo": repo.name,
+          "label": labels.get(repo.name.lower(), repo.name),
+          "branch": branch,
+          "dirty_count": dirty_count,
+          "commit_ts": commit_ts,
+          "commit_rel": commit_rel,
+          "commit_subj": commit_subj,
+        }
+      )
+    except Exception:
+      continue
+  rows.sort(key=lambda r: (1 if r["dirty_count"] > 0 else 0, r["commit_ts"]), reverse=True)
+  return rows
+
+
+def discover_active_repo_names(scan_root: Path, limit: int = 12) -> list[str]:
+  """Return top active repository names for Front-Desk AI context."""
+  try:
+    return [str(r["repo"]) for r in _inspect_repos_activity(scan_root, limit=30)[:limit]]
+  except Exception:
+    return [p.name for p in discover_repos(scan_root, limit=limit)]
+
+
 def _read_mem_available_gb() -> tuple[float, float]:
   try:
     info: dict[str, int] = {}
@@ -163,6 +325,24 @@ def _read_mem_available_gb() -> tuple[float, float]:
     return avail, total
   except Exception:
     return 0.0, 0.0
+
+
+def _fetch_mail_status() -> dict[str, Any]:
+  url = os.environ.get("VOICE_MAIL_STATUS_URL", DEFAULT_MAIL_STATUS_URL).strip() or DEFAULT_MAIL_STATUS_URL
+  with urlopen(url, timeout=4) as resp:
+    return json.loads(resp.read().decode("utf-8"))
+
+
+def _resolve_email_recipient(raw_to: Any) -> str:
+  if isinstance(raw_to, list):
+    items = [str(x).strip() for x in raw_to if str(x).strip()]
+    if items:
+      return _resolve_email_recipient(items[0])
+    return OWNER_DEFAULT_EMAIL
+  clean = str(raw_to or "").strip()
+  if not clean or clean.lower() in {"me", "myself", "my mail", "owner", "self", "my email"}:
+    return OWNER_DEFAULT_EMAIL
+  return clean
 
 
 def _script_server_status(_args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
@@ -203,6 +383,25 @@ def _script_list_repos(_args: dict[str, Any], ctx: ScriptContext) -> ScriptResul
     summary=f"Found {len(repos)} repositories, including {sample}{extra}.",
     details={"repos": repos},
   )
+
+
+def _script_active_repos(_args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
+  ranked = _inspect_repos_activity(ctx.scan_root, limit=40)
+  if not ranked:
+    return ScriptResult(ok=True, summary="No git repositories found.", details={"repos": []})
+  top = ranked[:6]
+  phrases: list[str] = []
+  for r in top:
+    dirty = r["dirty_count"]
+    rel = r["commit_rel"]
+    if dirty > 0:
+      phrases.append(f"{r['repo']} on {r['branch']} with {dirty} change{'s' if dirty != 1 else ''}")
+    elif rel:
+      phrases.append(f"{r['repo']} updated {rel}")
+    else:
+      phrases.append(r["repo"])
+  summary = "Your most active repos right now are " + ", ".join(phrases) + "."
+  return ScriptResult(ok=True, summary=summary, details={"repos": top})
 
 
 def _script_git_status(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
@@ -249,6 +448,39 @@ def _script_git_status(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult
   return ScriptResult(ok=True, summary=msg, details={"repos": details})
 
 
+def _script_recent_commits(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
+  target = str(args.get("repo") or "").strip().lower()
+  limit = max(1, min(10, int(args.get("limit") or 5)))
+  repo_path: Path | None = None
+  if target:
+    matches = [r for r in discover_repos(ctx.scan_root, limit=40) if target in r.name.lower()]
+    if not matches:
+      return ScriptResult(ok=False, summary=f"I could not find a repo matching {target}.", details={})
+    repo_path = matches[0]
+  else:
+    ranked = _inspect_repos_activity(ctx.scan_root, limit=40)
+    if not ranked:
+      return ScriptResult(ok=False, summary="No git repositories found.", details={})
+    repo_path = ctx.scan_root / ranked[0]["repo"]
+
+  cp = subprocess.run(
+    ["git", "-C", str(repo_path), "log", f"-n{limit}", "--format=%s (%cr)"],
+    capture_output=True,
+    text=True,
+    timeout=4,
+    check=False,
+  )
+  lines = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip()]
+  if not lines:
+    return ScriptResult(ok=True, summary=f"No commits found in {repo_path.name}.", details={"repo": repo_path.name, "commits": []})
+  spoken = "; ".join(lines[:5])
+  return ScriptResult(
+    ok=True,
+    summary=f"Latest commits in {repo_path.name}: {spoken}.",
+    details={"repo": repo_path.name, "commits": lines},
+  )
+
+
 def _script_read_file_excerpt(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
   raw_path = str(args.get("path") or "").strip()
   if not raw_path:
@@ -289,6 +521,216 @@ def _script_inbox_summary(_args: dict[str, Any], ctx: ScriptContext) -> ScriptRe
     ok=True,
     summary=f"{len(items)} items waiting: {names}{extra}. Say next or read it.",
     details={"count": len(items), "items": [dict(i) for i in items]},
+  )
+
+
+def _script_worker_status(_args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
+  jobs = ctx.store.list_jobs(limit=5)
+  running = [j for j in jobs if j.get("status") == "running"]
+  if running:
+    names = ", ".join(str(j["task_name"]) for j in running[:3])
+    return ScriptResult(
+      ok=True,
+      summary=f"{len(running)} worker{'s' if len(running) != 1 else ''} running: {names}.",
+      details={"running": running, "recent": jobs},
+    )
+  if not jobs:
+    return ScriptResult(ok=True, summary="No workers running and no recent jobs.", details={"running": [], "recent": []})
+  latest = jobs[0]
+  return ScriptResult(
+    ok=True,
+    summary=f"No workers running. Latest job was {latest['task_name']}, status {latest['status']}.",
+    details={"running": [], "recent": jobs},
+  )
+
+
+def _script_running_services(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptResult:
+  cp = subprocess.run(
+    ["systemctl", "--user", "list-units", "--type=service", "--all", "--no-pager", "--plain"],
+    capture_output=True,
+    text=True,
+    timeout=4,
+    check=False,
+  )
+  active: list[str] = []
+  unhealthy: list[str] = []
+  for raw in cp.stdout.splitlines():
+    parts = raw.split()
+    if len(parts) < 4:
+      continue
+    unit, _load, active_state, sub_state = parts[0], parts[1], parts[2], parts[3]
+    if not unit.endswith(".service"):
+      continue
+    name = unit[:-8]
+    if not any(name.startswith(p) for p in SERVICE_PREFIXES):
+      continue
+    if active_state == "active" and sub_state == "running":
+      active.append(name)
+    elif active_state in {"failed", "inactive", "activating"}:
+      unhealthy.append(f"{name} is {active_state}")
+  if not active and not unhealthy:
+    return ScriptResult(ok=True, summary="No tracked project services were found.", details={"active": [], "unhealthy": []})
+  if unhealthy:
+    issues = ", ".join(unhealthy[:5])
+    return ScriptResult(
+      ok=True,
+      summary=f"{len(active)} project services active. Issues: {issues}.",
+      details={"active": active, "unhealthy": unhealthy},
+    )
+  return ScriptResult(
+    ok=True,
+    summary=f"All {len(active)} tracked project services are running cleanly.",
+    details={"active": active, "unhealthy": []},
+  )
+
+
+def _script_disk_and_gpu(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptResult:
+  parts: list[str] = []
+  details: dict[str, Any] = {}
+  for label, path in (("root", Path("/")), ("data2", Path("/data2"))):
+    if not path.exists():
+      continue
+    usage = shutil.disk_usage(path)
+    free_gb = usage.free / (1024**3)
+    total_gb = usage.total / (1024**3)
+    details[label] = {"free_gb": round(free_gb, 1), "total_gb": round(total_gb, 1)}
+    parts.append(f"{free_gb:.0f} gigabytes free on {label}")
+
+  try:
+    cp = subprocess.run(
+      [
+        "nvidia-smi",
+        "--query-gpu=name,temperature.gpu,memory.used,memory.total,utilization.gpu",
+        "--format=csv,noheader,nounits",
+      ],
+      capture_output=True,
+      text=True,
+      timeout=3,
+      check=False,
+    )
+    line = cp.stdout.strip().splitlines()[0] if cp.stdout.strip() else ""
+    if cp.returncode == 0 and line:
+      cols = [c.strip() for c in line.split(",")]
+      if len(cols) >= 5:
+        name, temp, used, total, util = cols[:5]
+        details["gpu"] = {"name": name, "temp_c": temp, "mem_used_mb": used, "mem_total_mb": total, "util_pct": util}
+        parts.append(f"GPU at {temp} degrees, {used} of {total} megabytes VRAM used")
+  except Exception:
+    pass
+
+  return ScriptResult(ok=True, summary=". ".join(parts) + "." if parts else "Disk and GPU stats unavailable.", details=details)
+
+
+def _script_agy_quota(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptResult:
+  cp = subprocess.run(
+    ["agy", "usage", "--json"],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=10,
+    check=False,
+  )
+  if cp.returncode != 0:
+    return ScriptResult(ok=False, summary="Could not read AGY quota right now.", details={"stderr": cp.stderr[:200]})
+  raw = cp.stdout.strip()
+  data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+  cmd = data.get("command") if isinstance(data.get("command"), dict) else {}
+  payload = cmd.get("data") if isinstance(cmd.get("data"), dict) else data
+  groups = payload.get("groups") if isinstance(payload.get("groups"), list) else []
+  bits: list[str] = []
+  for grp in groups[:4]:
+    if not isinstance(grp, dict):
+      continue
+    gname = str(grp.get("name") or "").strip()
+    buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+    if not buckets:
+      continue
+    first = buckets[0]
+    frac = float(first.get("remaining_fraction") or 0.0)
+    bits.append(f"{gname} {round(frac * 100)} percent left")
+  if not bits:
+    return ScriptResult(ok=True, summary="AGY quota data is empty.", details=payload)
+  return ScriptResult(ok=True, summary="Quota status: " + ", ".join(bits) + ".", details={"groups": groups})
+
+
+def _script_mail_status(_args: dict[str, Any], _ctx: ScriptContext) -> ScriptResult:
+  try:
+    st = _fetch_mail_status()
+  except (HTTPError, URLError, Exception) as exc:
+    return ScriptResult(ok=False, summary=f"Project Manager mail service is unreachable: {exc}.", details={"error": str(exc)})
+  ready = (
+    st.get("provider") == "proton"
+    and st.get("host") == "smtp.protonmail.ch"
+    and st.get("port") == 587
+    and bool(st.get("configured"))
+    and bool(st.get("auth_configured"))
+  )
+  dry_run = bool(st.get("dry_run"))
+  sender = str(st.get("from") or "")
+  if ready and not dry_run:
+    msg = f"Mail is ready via Proton SMTP from {sender}, live sending enabled."
+  elif ready and dry_run:
+    msg = f"Mail is configured via Proton SMTP from {sender}, currently in dry run mode."
+  else:
+    msg = "Mail is not fully configured for Proton SMTP right now."
+  return ScriptResult(ok=ready, summary=msg, details=st)
+
+
+def _script_send_email(args: dict[str, Any], ctx: ScriptContext) -> ScriptResult:
+  to_addr = _resolve_email_recipient(args.get("to"))
+  subject = str(args.get("subject") or "").strip()
+  body = str(args.get("text") or args.get("body") or "").strip()
+  use_last_inbox = bool(args.get("use_last_inbox", False))
+
+  if use_last_inbox or not body:
+    items = ctx.store.list_inbox_items(include_archived=True, limit=1)
+    if items:
+      latest = items[0]
+      if not body:
+        body = str(latest.get("full_text") or latest.get("briefing_text") or "").strip()
+      if not subject:
+        subject = f"Voice Cockpit: {latest.get('task_name', 'Update')}"
+  if not subject:
+    subject = "Voice Cockpit Update"
+  if not body:
+    return ScriptResult(ok=False, summary="Cannot send an empty email. Tell me what to include.", details={})
+
+  try:
+    st = _fetch_mail_status()
+  except Exception as exc:
+    return ScriptResult(ok=False, summary=f"Mail status check failed: {exc}.", details={"error": str(exc)})
+  if (
+    st.get("provider") != "proton"
+    or st.get("host") != "smtp.protonmail.ch"
+    or st.get("port") != 587
+    or not st.get("configured")
+    or not st.get("auth_configured")
+  ):
+    return ScriptResult(ok=False, summary="Mail send refused: Proton SMTP is not ready.", details=st)
+
+  mail_bin = os.environ.get("VOICE_SEND_MAIL_BIN", DEFAULT_SEND_MAIL_BIN).strip() or DEFAULT_SEND_MAIL_BIN
+  if not Path(mail_bin).is_file():
+    return ScriptResult(ok=False, summary="Send mail helper script is missing in project-manager.", details={"bin": mail_bin})
+
+  cp = subprocess.run(
+    [mail_bin, "--to", to_addr, "--subject", subject, "--text", body],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    timeout=25,
+    check=False,
+  )
+  if cp.returncode != 0:
+    detail = (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()[:180]
+    return ScriptResult(ok=False, summary=f"Email failed: {detail}", details={"stderr": cp.stderr, "stdout": cp.stdout})
+  try:
+    resp = json.loads(cp.stdout) if cp.stdout.strip().startswith("{") else {"raw": cp.stdout.strip()}
+  except Exception:
+    resp = {"raw": cp.stdout.strip()}
+  return ScriptResult(
+    ok=True,
+    summary=f"Email submitted to {to_addr} with subject {subject}.",
+    details={"to": to_addr, "subject": subject, "response": resp},
   )
 
 
