@@ -90,10 +90,20 @@ class VoiceWsHub:
     for cid, sess in list(self._clients.items()):
       mode = str(sess.phone_state.get("mode") or "idle").lower()
       headset = bool(sess.phone_state.get("headset_connected", False))
+      allow_speaker = bool(sess.phone_state.get("allow_speaker_knocks", False))
+      can_announce = headset or allow_speaker
       busy = mode in {"playing", "capturing", "reply_window"} or sess.announcement_ignored
 
       try:
-        if is_alert and headset:
+        # Always keep the Flutter Inbox list & badge up to date.
+        await sess.send_json(
+          {
+            "type": "inbox_sync",
+            "pending_count": self.store.count_pending_inbox(),
+            "item": _public_inbox_item(item),
+          }
+        )
+        if is_alert and can_announce:
           await sess.send_json(
             {
               "type": "agent_alert",
@@ -106,7 +116,10 @@ class VoiceWsHub:
               "cue": "offline_double_beep",
             }
           )
-        elif headset and not busy:
+          await self._stream_tts_to_client(
+            sess, f"alert_{item['id']}", str(item["briefing_text"]), open_reply_window_ms=4000
+          )
+        elif can_announce and not busy:
           self.store.update_inbox_status(int(item["id"]), "announced")
           await sess.send_json(
             {
@@ -120,14 +133,8 @@ class VoiceWsHub:
               "cue": "inbox_knock",
             }
           )
-        else:
-          # Anti-spam batching: update silently without interrupting.
-          await sess.send_json(
-            {
-              "type": "inbox_sync",
-              "pending_count": self.store.count_pending_inbox(),
-              "item": _public_inbox_item(item),
-            }
+          await self._stream_tts_to_client(
+            sess, f"knock_{item['id']}", str(item["headline"]), open_reply_window_ms=4000
           )
       except Exception:
         dead.append(cid)
@@ -407,6 +414,14 @@ class VoiceWsHub:
             resume_last=bool(action.get("resume_last", False)),
           )
           spawned_jobs.append({"job_id": job["job_id"], "task_name": job["task_name"], "status": job["status"]})
+          if sess is not None:
+            await sess.send_json(
+              {
+                "type": "worker_started",
+                "job_id": job["job_id"],
+                "task_name": job["task_name"],
+              }
+            )
           cue = cue or "rising_chime"
         except Exception as exc:
           error_text = str(exc)
@@ -489,7 +504,14 @@ class VoiceWsHub:
       await sess.send_json({"type": "turn_result", **result_payload})
     return result_payload
 
-  async def _stream_tts_to_client(self, sess: ClientSession, capture_id: str, text: str) -> float:
+  async def _stream_tts_to_client(
+    self,
+    sess: ClientSession,
+    capture_id: str,
+    text: str,
+    *,
+    open_reply_window_ms: int = 0,
+  ) -> float:
     from .tts import split_sentences
 
     t0 = time.monotonic()
@@ -516,7 +538,13 @@ class VoiceWsHub:
       # Stream in ~8 KB frames so Android AudioTrack starts playing cleanly.
       for off in range(0, len(pcm), 8192):
         await sess.send_bytes(pcm[off : off + 8192])
-    await sess.send_json({"type": "tts_end", "capture_id": capture_id})
+    await sess.send_json(
+      {
+        "type": "tts_end",
+        "capture_id": capture_id,
+        "open_reply_window_ms": max(0, int(open_reply_window_ms)),
+      }
+    )
     return first_chunk_ms
 
   def _schedule_undo_5s(self, action_id: str, script_name: str, args: dict[str, Any]) -> None:

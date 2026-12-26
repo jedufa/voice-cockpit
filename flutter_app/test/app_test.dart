@@ -48,6 +48,12 @@ class FakeCockpitBridge implements CockpitBridge {
   Future<void> setPhrases(ReflexPhrases phrases) async => calls.add('phrases');
 
   @override
+  Future<void> setCaptureOptions({
+    required bool autoSendOnSilence,
+    required bool allowSpeakerKnocks,
+  }) async => calls.add('opts:$autoSendOnSilence:$allowSpeakerKnocks');
+
+  @override
   Future<void> setServerUrl(String serverUrl) async => calls.add('url:$serverUrl');
 
   @override
@@ -96,6 +102,8 @@ void main() {
     await tester.pump();
     expect(bridge.calls, contains('session:start'));
 
+    await tester.ensureVisible(find.text('Rising Chime'));
+    await tester.pump();
     await tester.tap(find.text('Rising Chime'));
     await tester.pump();
     expect(bridge.calls, contains('cue:rising_chime'));
@@ -144,5 +152,22 @@ void main() {
     await tester.tap(find.text('Inbox'));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.text('Inbox is clear — no pending briefings.'), findsOneWidget);
+  });
+
+  testWidgets('capture options switches persist and notify bridge', (tester) async {
+    final bridge = FakeCockpitBridge();
+    await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.text('Auto-send on silence (2.2s)'), findsOneWidget);
+    expect(find.text('Announce on speaker'), findsOneWidget);
+
+    await tester.tap(find.text('Auto-send on silence (2.2s)'));
+    await tester.pump();
+    expect(bridge.calls, contains('opts:false:true'));
+
+    await tester.tap(find.text('Announce on speaker'));
+    await tester.pump();
+    expect(bridge.calls, contains('opts:false:false'));
   });
 }

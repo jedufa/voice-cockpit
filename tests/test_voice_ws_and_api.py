@@ -195,3 +195,45 @@ def test_offline_clip_upload_idempotency_and_inbox_range(tmp_path: Path) -> None
     assert audio.status_code == 206
     assert audio.headers["Accept-Ranges"] == "bytes"
     assert len(audio.content) == 101
+
+
+def test_speaker_knock_streams_headline_and_worker_started(tmp_path: Path) -> None:
+  app, svc = _make_test_app(tmp_path)
+  with TestClient(app) as client:
+    with client.websocket_connect("/ws/voice") as ws:
+      hello = ws.receive_json()
+      assert hello["type"] == "hello"
+
+      # Opt into speaker knocks without headset.
+      ws.send_json(
+        {
+          "type": "state_update",
+          "phone_state": {"mode": "armed_listening", "headset_connected": False, "allow_speaker_knocks": True},
+        }
+      )
+      # Spawn a worker via text turn and expect worker_started frame + turn_result.
+      ws.send_json(
+        {
+          "type": "capture_text",
+          "capture_id": "cap_wrk_1",
+          "text": "build a quick summary script for tests",
+          "phone_state": {"mode": "armed_listening", "headset_connected": False, "allow_speaker_knocks": True},
+        }
+      )
+      saw_worker_started = False
+      saw_knock = False
+      saw_tts_end_reply_window = False
+      for _ in range(40):
+        msg = ws.receive()
+        if "text" in msg and msg["text"]:
+          obj = json.loads(msg["text"])
+          if obj.get("type") == "worker_started":
+            saw_worker_started = True
+          if obj.get("type") == "inbox_knock":
+            saw_knock = True
+          if obj.get("type") == "tts_end" and obj.get("open_reply_window_ms") == 4000:
+            saw_tts_end_reply_window = True
+            break
+      assert saw_worker_started is True
+      assert saw_knock is True
+      assert saw_tts_end_reply_window is True

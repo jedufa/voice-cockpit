@@ -51,12 +51,15 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   bool _sessionActive = false;
   bool _wsConnected = false;
   bool _headsetConnected = false;
+  bool _autoSendOnSilence = true;
+  bool _allowSpeakerKnocks = true;
   String _mode = 'idle';
   int _outboxCount = 0;
   int? _lastRttMs;
   String _partial = '';
   String _lastReply = '';
   String _statusNotice = '';
+  String _activeWorkerName = '';
   String _spikeReport = '';
   final List<String> _eventLog = [];
 
@@ -85,6 +88,12 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         entry.value.text = saved;
       }
     }
+    _autoSendOnSilence = prefs.getBool('auto_send_on_silence') ?? true;
+    _allowSpeakerKnocks = prefs.getBool('allow_speaker_knocks') ?? true;
+    await widget.bridge.setCaptureOptions(
+      autoSendOnSilence: _autoSendOnSilence,
+      allowSpeakerKnocks: _allowSpeakerKnocks,
+    );
     await _refreshAll();
   }
 
@@ -106,7 +115,11 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         if (r.isNotEmpty) _lastReply = r;
         if (evt['reason'] == 'ws_connected') shouldRefresh = true;
       } else if (type == 'hello' || type == 'inbox_sync') {
+        if (type == 'inbox_sync') _activeWorkerName = '';
         shouldRefresh = true;
+      } else if (type == 'worker_started') {
+        _activeWorkerName = (evt['taskName'] ?? 'Background task').toString();
+        _statusNotice = 'Working: $_activeWorkerName';
       } else if (type == 'partial') {
         _partial = (evt['text'] ?? '').toString();
       } else if (type == 'reply') {
@@ -118,6 +131,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         _statusNotice = 'Lane ${evt['lane']} • ${(evt['totalMs'] as num?)?.round() ?? 0} ms';
         shouldRefresh = true;
       } else if (type == 'inbox_knock') {
+        _activeWorkerName = '';
         _statusNotice = 'Inbox knock: ${evt['headline']}';
         shouldRefresh = true;
       } else if (type == 'watchdog_timeout') {
@@ -362,11 +376,67 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Auto-send on silence (2.2s)'),
+                  subtitle: const Text('Hands-free send after pause; turn off for Think mode with "send it"'),
+                  value: _autoSendOnSilence,
+                  onChanged: (val) async {
+                    setState(() => _autoSendOnSilence = val);
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setBool('auto_send_on_silence', val);
+                    await widget.bridge.setCaptureOptions(
+                      autoSendOnSilence: _autoSendOnSilence,
+                      allowSpeakerKnocks: _allowSpeakerKnocks,
+                    );
+                  },
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Announce on speaker'),
+                  subtitle: const Text('Speak inbox knocks even without earbuds'),
+                  value: _allowSpeakerKnocks,
+                  onChanged: (val) async {
+                    setState(() => _allowSpeakerKnocks = val);
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setBool('allow_speaker_knocks', val);
+                    await widget.bridge.setCaptureOptions(
+                      autoSendOnSilence: _autoSendOnSilence,
+                      allowSpeakerKnocks: _allowSpeakerKnocks,
+                    );
+                  },
+                ),
               ],
             ),
           ),
         ),
         const SizedBox(height: 12),
+        if (_activeWorkerName.isNotEmpty || _inbox.isNotEmpty)
+          Card(
+            child: ListTile(
+              dense: true,
+              leading: Icon(_activeWorkerName.isNotEmpty ? Icons.hourglass_top : Icons.mark_email_unread_outlined),
+              title: Text(
+                _activeWorkerName.isNotEmpty
+                    ? 'Running: $_activeWorkerName'
+                    : 'Latest inbox: ${_inbox.last.headline}',
+              ),
+              subtitle: _activeWorkerName.isEmpty ? Text(_inbox.last.taskName) : null,
+              trailing: _activeWorkerName.isEmpty
+                  ? FilledButton.tonalIcon(
+                      onPressed: () {
+                        final item = _inbox.last;
+                        widget.bridge.playInboxAudio(item.id.toString(), item.audioUrl, item.headline);
+                      },
+                      icon: const Icon(Icons.play_arrow, size: 18),
+                      label: const Text('Play'),
+                    )
+                  : null,
+            ),
+          ),
         if (_statusNotice.isNotEmpty)
           Card(
             child: ListTile(

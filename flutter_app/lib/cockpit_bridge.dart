@@ -20,6 +20,10 @@ abstract class CockpitBridge {
   Future<void> playNextInbox();
   Future<void> syncInboxQueue(List<InboxItem> items);
   Future<void> setPhrases(ReflexPhrases phrases);
+  Future<void> setCaptureOptions({
+    required bool autoSendOnSilence,
+    required bool allowSpeakerKnocks,
+  });
   Future<Map<String, Object?>> runAudioRouteSpike();
   Future<void> runVpnPingProbe();
   Future<void> runAudioFocusSpike();
@@ -107,6 +111,15 @@ class NativeCockpitBridge implements CockpitBridge {
   @override
   Future<void> setPhrases(ReflexPhrases phrases) =>
       _control.invokeMethod<void>('setPhrases', {'phrases': phrases.toMap()});
+
+  @override
+  Future<void> setCaptureOptions({
+    required bool autoSendOnSilence,
+    required bool allowSpeakerKnocks,
+  }) => _control.invokeMethod<void>('setCaptureOptions', {
+    'autoSendOnSilence': autoSendOnSilence,
+    'allowSpeakerKnocks': allowSpeakerKnocks,
+  });
 
   @override
   Future<Map<String, Object?>> runAudioRouteSpike() async {

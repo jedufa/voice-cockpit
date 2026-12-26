@@ -108,6 +108,12 @@ class VoiceCockpitService : Service() {
     private var lastVoiceActivityMs = 0L
     private var longPausePrompted = false
 
+    @Volatile
+    var autoSendOnSilence: Boolean = true
+    @Volatile
+    var allowSpeakerKnocks: Boolean = true
+    private val silenceAutoSendMs = 2200L
+
     private val mediaLog = mutableListOf<String>()
     private val inboxQueue = mutableListOf<Map<String, Any?>>()
     private var inboxCursor = 0
@@ -228,6 +234,13 @@ class VoiceCockpitService : Service() {
         emitStateSnapshot("url_changed")
     }
 
+    fun setCaptureOptions(autoSend: Boolean, allowSpeaker: Boolean) {
+        autoSendOnSilence = autoSend
+        allowSpeakerKnocks = allowSpeaker
+        pushPhoneState()
+        emitStateSnapshot("options_changed")
+    }
+
     fun startSession(url: String? = null) {
         if (!url.isNullOrBlank()) serverUrl = url.trim().trimEnd('/')
         sessionActive = true
@@ -338,14 +351,17 @@ class VoiceCockpitService : Service() {
         val capId = activeCaptureId
         Thread {
             val buf = ByteArray(3200) // 100ms at 16 kHz mono PCM16
+            var heardSpeech = false
             try {
                 while (recording.get()) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read > 0) {
                         val chunk = buf.copyOf(read)
                         offlineBuffer.write(chunk)
+                        val now = System.currentTimeMillis()
                         if (rmsEnergy(chunk) > 450.0) {
-                            lastVoiceActivityMs = System.currentTimeMillis()
+                            heardSpeech = true
+                            lastVoiceActivityMs = now
                             longPausePrompted = false
                         }
                         if (!offlineModeForCapture && socket.isConnected) {
@@ -354,6 +370,17 @@ class VoiceCockpitService : Service() {
                             }
                         } else {
                             offlineModeForCapture = true
+                        }
+                        if (
+                            autoSendOnSilence &&
+                            mode == CockpitMode.CAPTURING &&
+                            heardSpeech &&
+                            (now - lastVoiceActivityMs) >= silenceAutoSendMs
+                        ) {
+                            mainHandler.post {
+                                if (recording.get()) stopCapture(send = true)
+                            }
+                            break
                         }
                     }
                 }
@@ -401,6 +428,18 @@ class VoiceCockpitService : Service() {
         focusHelper.abandonFocus()
         setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
         emitStateSnapshot(if (send) "capture_sent" else "capture_cancelled")
+    }
+
+    private fun closeMicAfterServerFinalize(cue: CockpitCue?) {
+        if (!recording.getAndSet(false)) {
+            return
+        }
+        mainHandler.removeCallbacks(longPauseRunnable)
+        activeCaptureId = ""
+        focusHelper.abandonFocus()
+        cue?.let { CockpitCues.play(it) }
+        setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
+        emitStateSnapshot("server_finalized")
     }
 
     fun sendTextCommand(text: String) {
@@ -545,6 +584,9 @@ class VoiceCockpitService : Service() {
     }
 
     private fun startStreamTts(sampleRate: Int) {
+        if (recording.get()) {
+            closeMicAfterServerFinalize(null)
+        }
         stopPlayback()
         streamSampleRate = sampleRate
         focusHelper.requestSpeechFocus(duckOthers = false)
@@ -584,7 +626,7 @@ class VoiceCockpitService : Service() {
         }
     }
 
-    private fun finishStreamTts() {
+    private fun finishStreamTts(openReplyWindowMs: Int = 0) {
         val track = streamPlaybackTrack
         streamPlaybackTrack = null
         if (track != null) {
@@ -601,8 +643,13 @@ class VoiceCockpitService : Service() {
                         setMode(if (sessionActive) CockpitMode.ARMED_LISTENING else CockpitMode.IDLE)
                     }
                     updateMediaPlaybackState(PlaybackStateCompat.STATE_STOPPED)
+                    if (openReplyWindowMs > 0 && sessionActive) {
+                        startCapture(isReplyWindow = true)
+                    }
                 }
             }.start()
+        } else if (openReplyWindowMs > 0 && sessionActive) {
+            mainHandler.post { startCapture(isReplyWindow = true) }
         }
     }
 
@@ -625,6 +672,22 @@ class VoiceCockpitService : Service() {
             "stt_final" -> {
                 lastPartial = obj.optString("text")
                 emitEvent("partial", mapOf("text" to lastPartial))
+                if (recording.get()) {
+                    closeMicAfterServerFinalize(CockpitCue.RISING_CHIME)
+                }
+            }
+            "capture_cancelled" -> {
+                closeMicAfterServerFinalize(CockpitCue.SOFT_TICK)
+                emitEvent("notice", mapOf("message" to "Capture cancelled"))
+            }
+            "worker_started" -> {
+                emitEvent(
+                    "worker_started",
+                    mapOf(
+                        "jobId" to obj.optString("job_id"),
+                        "taskName" to obj.optString("task_name"),
+                    ),
+                )
             }
             "play_cue" -> playCue(obj.optString("cue"))
             "tts_start" -> {
@@ -632,7 +695,7 @@ class VoiceCockpitService : Service() {
                 startStreamTts(obj.optInt("sample_rate", 22050))
                 emitEvent("reply", mapOf("text" to lastReply))
             }
-            "tts_end" -> finishStreamTts()
+            "tts_end" -> finishStreamTts(openReplyWindowMs = obj.optInt("open_reply_window_ms", 0))
             "client_cmd" -> handleClientCmd(obj)
             "inbox_sync" -> {
                 emitEvent("inbox_sync", mapOf("pendingCount" to obj.optInt("pending_count", 0)))
@@ -641,12 +704,9 @@ class VoiceCockpitService : Service() {
                 announcedItemId = obj.optString("item_id")
                 val headline = obj.optString("headline")
                 val audioUrl = obj.optString("audio_url")
-                if (focusHelper.isHeadsetConnected()) {
+                if (focusHelper.isHeadsetConnected() || allowSpeakerKnocks) {
                     CockpitCues.play(CockpitCue.INBOX_KNOCK)
                     emitEvent("inbox_knock", mapOf("itemId" to announcedItemId, "headline" to headline, "audioUrl" to audioUrl))
-                    if (obj.optInt("open_reply_window_ms", 0) > 0) {
-                        startCapture(isReplyWindow = true)
-                    }
                 }
             }
             "agent_alert" -> {
@@ -875,6 +935,7 @@ class VoiceCockpitService : Service() {
     private fun buildPhoneState(): Map<String, Any> = mapOf(
         "mode" to mode.wireName,
         "headset_connected" to focusHelper.isHeadsetConnected(),
+        "allow_speaker_knocks" to allowSpeakerKnocks,
         "current_item_id" to (currentItemId ?: ""),
         "announced_item_id" to (announcedItemId ?: ""),
         "playback_pos_ms" to if (playbackSampleRate > 0) (playbackByteOffset * 1000L) / (playbackSampleRate * 2) else 0L,
@@ -904,6 +965,8 @@ class VoiceCockpitService : Service() {
                 "reply" to lastReply,
                 "serverUrl" to serverUrl,
                 "sessionWindowMin" to (sessionWindowMs / 60000L),
+                "autoSendOnSilence" to autoSendOnSilence,
+                "allowSpeakerKnocks" to allowSpeakerKnocks,
             ),
         )
     }
