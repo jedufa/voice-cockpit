@@ -40,6 +40,25 @@ else
   echo "[ok] STT model already present at ${STT_DIR}"
 fi
 
+# Download sherpa-onnx Parakeet-TDT 0.6B v2 int8 second-pass model (idempotent, non-fatal).
+P2_NAME="sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+P2_DIR="${MODELS_DIR}/stt/${P2_NAME}"
+if [[ ! -d "${P2_DIR}" ]]; then
+  echo "[setup] Downloading Parakeet-TDT 0.6B v2 int8 second-pass model..."
+  TMP_P2="${MODELS_DIR}/stt/${P2_NAME}.tar.bz2"
+  P2_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${P2_NAME}.tar.bz2"
+  if curl -fL --retry 2 --connect-timeout 15 --max-time 600 -o "${TMP_P2}" "${P2_URL}"; then
+    tar -xjf "${TMP_P2}" -C "${MODELS_DIR}/stt"
+    rm -f "${TMP_P2}"
+    echo "[ok] Installed Parakeet second-pass model at ${P2_DIR}"
+  else
+    rm -f "${TMP_P2}"
+    echo "[warn] Could not download Parakeet model from ${P2_URL}; continuing with streaming Zipformer only." >&2
+  fi
+else
+  echo "[ok] Parakeet second-pass model already present at ${P2_DIR}"
+fi
+
 # Download Piper TTS English voice (idempotent, non-fatal).
 TTS_BASE="en_US-lessac-medium"
 TTS_ONNX="${MODELS_DIR}/tts/${TTS_BASE}.onnx"

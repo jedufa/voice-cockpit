@@ -247,8 +247,16 @@ class CorrectionLog:
     if not terms:
       return None
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # sherpa-onnx hotwords format accepts plain phrases (one per line).
-    clean_lines = [t.upper() for t in terms if re.search(r"[a-zA-Z0-9]", t)]
+    # Clean hyphen/underscore-separated repo names (e.g. sample-project -> SAMPLE PROJECT)
+    # so sherpa-onnx BPE hotword encoding never chokes on missing punctuation tokens.
+    seen: set[str] = set()
+    clean_lines: list[str] = []
+    for t in terms:
+      cleaned = re.sub(r"[-_./]+", " ", str(t or "")).strip()
+      cleaned = re.sub(r"\s+", " ", cleaned).upper()
+      if cleaned and re.search(r"[A-Z0-9]", cleaned) and cleaned not in seen:
+        seen.add(cleaned)
+        clean_lines.append(cleaned)
     out_path.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
     return out_path
 

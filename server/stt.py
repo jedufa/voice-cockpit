@@ -25,6 +25,8 @@ class SttResult:
   keyword: str = ""  # "", "send_it", or "cancel"
   duration_ms: float = 0.0
   engine: str = "stub"
+  raw_streaming_text: str = ""
+  second_pass_ms: float = 0.0
 
 
 class SttStreamSession(Protocol):
@@ -84,14 +86,21 @@ class StubSttSession:
 
 
 class SherpaSttSession:
-  """Streaming sherpa-onnx online transducer session."""
+  """Streaming sherpa-onnx online transducer session with optional offline Parakeet second pass."""
 
-  def __init__(self, recognizer: object, sample_rate: int = SAMPLE_RATE) -> None:
+  def __init__(
+    self,
+    recognizer: object,
+    sample_rate: int = SAMPLE_RATE,
+    second_pass: "OfflineParakeetEngine | None" = None,
+  ) -> None:
     self._recognizer = recognizer
     self._stream = recognizer.create_stream()  # type: ignore[attr-defined]
     self._sample_rate = sample_rate
+    self._second_pass = second_pass
     self._lock = threading.Lock()
     self._last_text = ""
+    self._pcm_buf = bytearray()
 
   def accept_pcm16(self, pcm_bytes: bytes) -> None:
     if not pcm_bytes:
@@ -99,8 +108,10 @@ class SherpaSttSession:
     even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if even_len <= 0:
       return
-    samples = np.frombuffer(pcm_bytes[:even_len], dtype=np.int16).astype(np.float32) / 32768.0
+    chunk = pcm_bytes[:even_len]
+    samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
     with self._lock:
+      self._pcm_buf.extend(chunk)
       self._stream.accept_waveform(self._sample_rate, samples)
       while self._recognizer.is_ready(self._stream):  # type: ignore[attr-defined]
         self._recognizer.decode_stream(self._stream)  # type: ignore[attr-defined]
@@ -123,12 +134,38 @@ class SherpaSttSession:
       while self._recognizer.is_ready(self._stream):  # type: ignore[attr-defined]
         self._recognizer.decode_stream(self._stream)  # type: ignore[attr-defined]
       raw = self._recognizer.get_result(self._stream).strip()  # type: ignore[attr-defined]
-    cleaned, kw = strip_trailing_control_phrase(_normalize_transcript(raw))
+      pcm_copy = bytes(self._pcm_buf)
+    stream_norm = _normalize_transcript(raw)
+    cleaned, kw = strip_trailing_control_phrase(stream_norm)
+    first_pass_ms = (time.monotonic() - t0) * 1000.0
+
+    # Two-pass hybrid: re-transcribe full clip with Parakeet-TDT 0.6B v2 int8 (CPU) for high accuracy + punctuation.
+    if (
+      self._second_pass is not None
+      and self._second_pass.ready
+      and kw != "cancel"
+      and len(pcm_copy) >= self._sample_rate // 2  # >= ~250ms audio
+    ):
+      t1 = time.monotonic()
+      p2_text = self._second_pass.transcribe_pcm16(pcm_copy, self._sample_rate)
+      p2_ms = (time.monotonic() - t1) * 1000.0
+      if p2_text:
+        p2_cleaned, p2_kw = strip_trailing_control_phrase(p2_text)
+        return SttResult(
+          text=p2_cleaned or cleaned,
+          keyword=p2_kw or kw,
+          duration_ms=first_pass_ms + p2_ms,
+          engine="zipformer+parakeet",
+          raw_streaming_text=cleaned,
+          second_pass_ms=p2_ms,
+        )
+
     return SttResult(
       text=cleaned,
       keyword=kw,
-      duration_ms=(time.monotonic() - t0) * 1000.0,
+      duration_ms=first_pass_ms,
       engine="sherpa-onnx",
+      raw_streaming_text=cleaned,
     )
 
 
@@ -155,19 +192,12 @@ def _find_model_file(model_dir: Path, pattern: str, prefer_int8: bool = True) ->
   return matches[0]
 
 
-class StreamingSttEngine:
-  """Manages CPU sherpa-onnx streaming recognizer with hotword reload support."""
+class OfflineParakeetEngine:
+  """Second-pass offline NVIDIA Parakeet-TDT 0.6B v2 (int8, CPU) recognizer via sherpa-onnx."""
 
-  def __init__(
-    self,
-    *,
-    model_dir: Path,
-    num_threads: int = 4,
-    hotwords_path: Path | None = None,
-  ) -> None:
+  def __init__(self, *, model_dir: Path, num_threads: int = 4) -> None:
     self.model_dir = Path(model_dir)
     self.num_threads = num_threads
-    self.hotwords_path = hotwords_path
     self._lock = threading.Lock()
     self._recognizer: object | None = None
     self._ready = False
@@ -182,9 +212,105 @@ class StreamingSttEngine:
   def error(self) -> str:
     return self._error
 
+  def _load(self) -> None:
+    if not self.model_dir.is_dir():
+      self._ready = False
+      self._error = f"Parakeet model dir missing: {self.model_dir}"
+      return
+    tokens = self.model_dir / "tokens.txt"
+    encoder = _find_model_file(self.model_dir, "encoder*.onnx")
+    decoder = _find_model_file(self.model_dir, "decoder*.onnx")
+    joiner = _find_model_file(self.model_dir, "joiner*.onnx")
+    if not (tokens.is_file() and encoder and decoder and joiner):
+      self._ready = False
+      self._error = f"Incomplete Parakeet model files in {self.model_dir}"
+      return
+    try:
+      import sherpa_onnx  # type: ignore[import-not-found]
+
+      recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=str(encoder),
+        decoder=str(decoder),
+        joiner=str(joiner),
+        tokens=str(tokens),
+        num_threads=self.num_threads,
+        sample_rate=SAMPLE_RATE,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        model_type="nemo_transducer",
+        provider="cpu",
+      )
+      with self._lock:
+        self._recognizer = recognizer
+        self._ready = True
+        self._error = ""
+      log.info("Loaded Parakeet-TDT second-pass STT from %s", self.model_dir)
+    except Exception as exc:
+      self._ready = False
+      self._error = str(exc)
+      log.warning("Parakeet second-pass load failed (%s); continuing with Zipformer only", exc)
+
+  def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> str:
+    with self._lock:
+      rec = self._recognizer
+    if rec is None or not pcm_bytes:
+      return ""
+    even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if even_len <= 0:
+      return ""
+    samples = np.frombuffer(pcm_bytes[:even_len], dtype=np.int16).astype(np.float32) / 32768.0
+    try:
+      stream = rec.create_stream()  # type: ignore[attr-defined]
+      stream.accept_waveform(sample_rate, samples)
+      rec.decode_stream(stream)  # type: ignore[attr-defined]
+      return " ".join(str(stream.result.text or "").strip().split())
+    except Exception as exc:
+      log.warning("Parakeet decode failed: %s", exc)
+      return ""
+
+
+class StreamingSttEngine:
+  """Manages CPU sherpa-onnx streaming Zipformer + optional Parakeet-TDT second-pass recognizer."""
+
+  def __init__(
+    self,
+    *,
+    model_dir: Path,
+    num_threads: int = 4,
+    hotwords_path: Path | None = None,
+    second_pass_dir: Path | None = None,
+  ) -> None:
+    self.model_dir = Path(model_dir)
+    self.num_threads = num_threads
+    self.hotwords_path = hotwords_path
+    self.second_pass: OfflineParakeetEngine | None = (
+      OfflineParakeetEngine(model_dir=second_pass_dir, num_threads=num_threads)
+      if second_pass_dir is not None
+      else None
+    )
+    self._lock = threading.Lock()
+    self._recognizer: object | None = None
+    self._ready = False
+    self._error = ""
+    self._load()
+
+  @property
+  def ready(self) -> bool:
+    return self._ready
+
+  @property
+  def second_pass_ready(self) -> bool:
+    return bool(self.second_pass is not None and self.second_pass.ready)
+
+  @property
+  def error(self) -> str:
+    return self._error
+
   @property
   def engine_name(self) -> str:
-    return "sherpa-onnx" if self._ready else "stub"
+    if not self._ready:
+      return "stub"
+    return "zipformer+parakeet" if self.second_pass_ready else "sherpa-onnx"
 
   def _load(self) -> None:
     if not self.model_dir.is_dir():
@@ -218,9 +344,11 @@ class StreamingSttEngine:
         "rule3_min_utterance_length": 20.0,
       }
       if self.hotwords_path and self.hotwords_path.is_file() and self.hotwords_path.stat().st_size > 0:
-        bpe_vocab = self.model_dir / "bpe.model"
+        bpe_vocab = self.model_dir / "bpe.vocab"
         if bpe_vocab.is_file():
           kwargs["decoding_method"] = "modified_beam_search"
+          kwargs["modeling_unit"] = "bpe"
+          kwargs["bpe_vocab"] = str(bpe_vocab)
           kwargs["hotwords_file"] = str(self.hotwords_path)
           kwargs["hotwords_score"] = 1.5
       try:
@@ -229,6 +357,8 @@ class StreamingSttEngine:
         # Retry cleanly without hotwords if model lacks BPE hotword metadata.
         kwargs.pop("hotwords_file", None)
         kwargs.pop("hotwords_score", None)
+        kwargs.pop("modeling_unit", None)
+        kwargs.pop("bpe_vocab", None)
         kwargs["decoding_method"] = "greedy_search"
         recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
 
@@ -251,7 +381,7 @@ class StreamingSttEngine:
       rec = self._recognizer
     if rec is None:
       return StubSttSession()
-    return SherpaSttSession(rec)
+    return SherpaSttSession(rec, second_pass=self.second_pass)
 
   def transcribe_pcm16(self, pcm_bytes: bytes) -> SttResult:
     session = self.create_session()

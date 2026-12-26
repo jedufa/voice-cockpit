@@ -57,6 +57,7 @@ class AppServices:
       model_dir=settings.stt_model_dir,
       num_threads=settings.stt_num_threads,
       hotwords_path=hotwords_file,
+      second_pass_dir=settings.stt_second_pass_dir,
     )
     self.tts = tts or StreamingTtsEngine(
       onnx_path=settings.tts_onnx_path,
@@ -146,6 +147,7 @@ def create_app(
       "uptime_sec": round(max(0.0, time.time() - svc.started_at), 1),
       "stt_ready": svc.stt.ready,
       "stt_engine": svc.stt.engine_name,
+      "stt_second_pass_ready": svc.stt.second_pass_ready,
       "tts_ready": svc.tts.ready,
       "tts_engine": svc.tts.engine_name,
       "tts_sample_rate": svc.tts.sample_rate,

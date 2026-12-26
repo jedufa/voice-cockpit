@@ -31,6 +31,7 @@ class Settings:
 
   # STT / TTS settings
   stt_model_name: str = "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+  stt_second_pass_model_name: str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
   stt_num_threads: int = 4
   tts_voice_name: str = "en_US-lessac-medium"
 
@@ -77,6 +78,10 @@ class Settings:
   @property
   def stt_model_dir(self) -> Path:
     return self.models_dir / "stt" / self.stt_model_name
+
+  @property
+  def stt_second_pass_dir(self) -> Path:
+    return self.models_dir / "stt" / self.stt_second_pass_model_name
 
   @property
   def tts_onnx_path(self) -> Path:
@@ -133,6 +138,9 @@ def load_settings() -> Settings:
     ),
     stt_model_name=os.environ.get(
       "VOICE_STT_MODEL_NAME", "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+    ).strip(),
+    stt_second_pass_model_name=os.environ.get(
+      "VOICE_STT_SECOND_PASS_MODEL_NAME", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
     ).strip(),
     stt_num_threads=max(1, int(os.environ.get("VOICE_STT_NUM_THREADS", "4") or "4")),
     tts_voice_name=os.environ.get("VOICE_TTS_VOICE_NAME", "en_US-lessac-medium").strip(),
