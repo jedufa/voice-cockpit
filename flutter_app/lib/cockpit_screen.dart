@@ -50,6 +50,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
     'cancel': TextEditingController(text: 'cancel it'),
   };
 
+  bool _developerMode = false;
   bool _sessionActive = false;
   bool _wsConnected = false;
   bool _headsetConnected = false;
@@ -126,6 +127,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         entry.value.text = saved;
       }
     }
+    _developerMode = prefs.getBool('developer_mode') ?? false;
     _handsFreeLoop = prefs.getBool('hands_free_loop') ?? true;
     _autoSendOnSilence = prefs.getBool('auto_send_on_silence') ?? true;
     _silenceAutoSendSec = (prefs.getInt('silence_auto_send_sec') ?? 10).clamp(2, 20);
@@ -280,12 +282,42 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
 
   @override
   Widget build(BuildContext context) {
-    final body = switch (_tab) {
-      0 => _buildCockpitTab(),
-      1 => _buildInboxTab(),
-      2 => _buildDiagnosticsTab(),
-      _ => _buildSettingsTab(),
-    };
+    final isSettingsTab = _developerMode ? _tab == 3 : _tab == 2;
+    final body = _developerMode
+        ? switch (_tab) {
+            0 => _buildCockpitTab(),
+            1 => _buildInboxTab(),
+            2 => _buildDiagnosticsTab(),
+            _ => _buildSettingsTab(),
+          }
+        : switch (_tab) {
+            0 => _buildSimpleVoiceTab(),
+            1 => _buildInboxTab(),
+            _ => _buildSettingsTab(),
+          };
+    final destinations = <NavigationDestination>[
+      NavigationDestination(
+        icon: const Icon(Icons.mic),
+        label: _developerMode ? 'Cockpit' : 'Voice',
+      ),
+      NavigationDestination(
+        icon: Badge(
+          isLabelVisible: _inbox.isNotEmpty,
+          label: Text('${_inbox.length}'),
+          child: const Icon(Icons.inbox),
+        ),
+        label: 'Inbox',
+      ),
+      if (_developerMode)
+        const NavigationDestination(icon: Icon(Icons.speed), label: 'Diagnostics'),
+      NavigationDestination(
+        icon: Badge(
+          isLabelVisible: _hasNewerApk,
+          child: const Icon(Icons.settings),
+        ),
+        label: 'Settings',
+      ),
+    ];
     return Scaffold(
       appBar: AppBar(
         title: const Text('Voice Cockpit'),
@@ -335,7 +367,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 ],
               ),
             ),
-          if (_tab == 3)
+          if (isSettingsTab)
             IconButton(
               key: const Key('appbar-guide-button'),
               icon: const Icon(Icons.help_outline),
@@ -382,35 +414,307 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
       ),
       body: SafeArea(child: body),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
+        selectedIndex: _tab.clamp(0, destinations.length - 1),
         onDestinationSelected: (idx) {
           setState(() => _tab = idx);
-          if (idx == 1 || idx == 2) {
+          if (idx == 1 || (_developerMode && idx == 2)) {
             unawaited(_refreshFlightsAndInbox());
           }
         },
-        destinations: [
-          const NavigationDestination(icon: Icon(Icons.mic), label: 'Cockpit'),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: _inbox.isNotEmpty,
-              label: Text('${_inbox.length}'),
-              child: const Icon(Icons.inbox),
-            ),
-            label: 'Inbox',
-          ),
-          const NavigationDestination(icon: Icon(Icons.speed), label: 'Diagnostics'),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: _hasNewerApk,
-              child: const Icon(Icons.settings),
-            ),
-            label: 'Settings',
-          ),
-        ],
+        destinations: destinations,
       ),
     );
   }
+
+  String _simpleStatusLabel() {
+    if (_activeWorkerName.isNotEmpty) {
+      return 'Working on $_activeWorkerName…';
+    }
+    if (!_sessionActive) {
+      return 'Tap to activate';
+    }
+    return switch (_mode) {
+      'capturing' => 'Listening… speak freely',
+      'playing' => 'Speaking…',
+      'reply_window' => 'Listening for your reply…',
+      'shutdown_prompt' => 'Say "keep listening" to stay active',
+      _ => 'Active — tap to speak',
+    };
+  }
+
+  Widget _buildSimpleVoiceTab() {
+    final isActive = _sessionActive;
+    final isCapturing = _mode == 'capturing' || _mode == 'reply_window';
+    final isPlaying = _mode == 'playing';
+
+    final Color ringColor = !isActive
+        ? const Color(0xFF38BDF8)
+        : isPlaying
+            ? const Color(0xFFFBBF24)
+            : isCapturing
+                ? const Color(0xFF34D399)
+                : const Color(0xFF38BDF8);
+    final Color fillColor = !isActive
+        ? const Color(0xFF13202E)
+        : isPlaying
+            ? const Color(0xFF2D2512)
+            : isCapturing
+                ? const Color(0xFF0E2F24)
+                : const Color(0xFF102A3D);
+
+    final IconData centerIcon = !isActive
+        ? Icons.mic_none_rounded
+        : isPlaying
+            ? Icons.graphic_eq_rounded
+            : Icons.mic_rounded;
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _simpleStatusLabel(),
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: isActive ? ringColor : Colors.white70,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _health == null
+                  ? 'Connecting…'
+                  : _health!.ok
+                      ? (_wsConnected ? 'Connected' : 'Server ready')
+                      : 'Server offline',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Colors.white54,
+              ),
+            ),
+            const SizedBox(height: 36),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              width: 204,
+              height: 204,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: fillColor,
+                border: Border.all(
+                  color: ringColor.withValues(alpha: isActive ? 0.95 : 0.45),
+                  width: isActive ? 3.5 : 2.5,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: ringColor.withValues(alpha: isActive ? 0.34 : 0.12),
+                    blurRadius: isActive ? 34 : 18,
+                    spreadRadius: isActive ? 4 : 0,
+                  ),
+                ],
+              ),
+              child: Material(
+                color: Colors.transparent,
+                shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  key: const Key('simple-main-circle-button'),
+                  customBorder: const CircleBorder(),
+                  onTap: () async {
+                    if (_sessionActive) {
+                      await widget.bridge.stopSession();
+                    } else {
+                      await widget.bridge.requestPermissions();
+                      await widget.bridge.startSession(_api.baseUrl);
+                    }
+                  },
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(centerIcon, size: 58, color: ringColor),
+                      const SizedBox(height: 10),
+                      Text(
+                        isActive ? 'Active' : 'Start',
+                        style: TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          color: isActive ? Colors.white : const Color(0xFFE5EEF6),
+                        ),
+                      ),
+                      if (isActive) ...[
+                        const SizedBox(height: 3),
+                        const Text(
+                          'Tap to turn off',
+                          style: TextStyle(fontSize: 12, color: Colors.white60),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 28),
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              alignment: WrapAlignment.center,
+              children: [
+                if (isCapturing) ...[
+                  FilledButton.icon(
+                    onPressed: () => widget.bridge.stopCapture(send: true),
+                    icon: const Icon(Icons.send),
+                    label: const Text('Send Now'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => widget.bridge.stopCapture(send: false),
+                    icon: const Icon(Icons.close),
+                    label: const Text('Cancel'),
+                  ),
+                ] else if (isPlaying) ...[
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Colors.redAccent,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: () => widget.bridge.stopPlayback(),
+                    icon: const Icon(Icons.stop),
+                    label: const Text('Stop Speaking'),
+                  ),
+                ] else if (isActive) ...[
+                  FilledButton.tonalIcon(
+                    onPressed: () => widget.bridge.startCapture(),
+                    icon: const Icon(Icons.mic),
+                    label: const Text('Tap to Speak'),
+                  ),
+                ],
+              ],
+            ),
+            if (_partial.isNotEmpty || _lastReply.isNotEmpty) ...[
+              const SizedBox(height: 26),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_partial.isNotEmpty)
+                        Text(
+                          _partial,
+                          style: const TextStyle(color: Colors.white70, fontSize: 13),
+                        ),
+                      if (_partial.isNotEmpty && _lastReply.isNotEmpty)
+                        const SizedBox(height: 8),
+                      if (_lastReply.isNotEmpty)
+                        Text(
+                          _lastReply,
+                          style: const TextStyle(color: Colors.white, fontSize: 14),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (_inbox.isNotEmpty && _activeWorkerName.isEmpty) ...[
+              const SizedBox(height: 16),
+              Card(
+                child: ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.mark_email_unread_outlined, color: Color(0xFF38BDF8)),
+                  title: const Text('Waiting in Inbox'),
+                  subtitle: Text(
+                    _inbox.last.headline,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: isPlaying
+                      ? FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.redAccent,
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: () => widget.bridge.stopPlayback(),
+                          icon: const Icon(Icons.stop, size: 18),
+                          label: const Text('Stop'),
+                        )
+                      : FilledButton.tonalIcon(
+                          onPressed: () {
+                            final item = _inbox.last;
+                            widget.bridge.playInboxAudio(
+                              item.id.toString(),
+                              item.audioUrl,
+                              item.headline,
+                            );
+                          },
+                          icon: const Icon(Icons.play_arrow, size: 18),
+                          label: const Text('Play'),
+                        ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildVoiceOptionsControls() => [
+    SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Hands-free auto-listen'),
+      subtitle: const Text('Starts listening when armed and after each reply — no Capture tap needed'),
+      value: _handsFreeLoop,
+      onChanged: (val) async {
+        setState(() => _handsFreeLoop = val);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('hands_free_loop', val);
+        await _pushCaptureOptions();
+      },
+    ),
+    SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: Text('Auto-send on silence (${_silenceAutoSendSec}s)'),
+      subtitle: const Text('Sends automatically after a pause; turn off for Think mode with "send it"'),
+      value: _autoSendOnSilence,
+      onChanged: (val) async {
+        setState(() => _autoSendOnSilence = val);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('auto_send_on_silence', val);
+        await _pushCaptureOptions();
+      },
+    ),
+    if (_autoSendOnSilence)
+      Slider(
+        key: const Key('silence-timeout-slider'),
+        min: 2,
+        max: 20,
+        divisions: 18,
+        label: '${_silenceAutoSendSec}s',
+        value: _silenceAutoSendSec.toDouble(),
+        onChanged: (v) => setState(() => _silenceAutoSendSec = v.round()),
+        onChangeEnd: (v) async {
+          final secs = v.round();
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setInt('silence_auto_send_sec', secs);
+          await _pushCaptureOptions();
+        },
+      ),
+    SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Announce on speaker'),
+      subtitle: const Text('Speak inbox knocks even without earbuds'),
+      value: _allowSpeakerKnocks,
+      onChanged: (val) async {
+        setState(() => _allowSpeakerKnocks = val);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('allow_speaker_knocks', val);
+        await _pushCaptureOptions();
+      },
+    ),
+  ];
 
   Widget _buildCockpitTab() {
     final h = _health;
@@ -489,61 +793,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   ],
                 ),
                 const SizedBox(height: 8),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Hands-free auto-listen'),
-                  subtitle: const Text('Starts listening when armed and after each reply — no Capture tap needed'),
-                  value: _handsFreeLoop,
-                  onChanged: (val) async {
-                    setState(() => _handsFreeLoop = val);
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setBool('hands_free_loop', val);
-                    await _pushCaptureOptions();
-                  },
-                ),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('Auto-send on silence (${_silenceAutoSendSec}s)'),
-                  subtitle: const Text('Sends automatically after a pause; turn off for Think mode with "send it"'),
-                  value: _autoSendOnSilence,
-                  onChanged: (val) async {
-                    setState(() => _autoSendOnSilence = val);
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setBool('auto_send_on_silence', val);
-                    await _pushCaptureOptions();
-                  },
-                ),
-                if (_autoSendOnSilence)
-                  Slider(
-                    key: const Key('silence-timeout-slider'),
-                    min: 2,
-                    max: 20,
-                    divisions: 18,
-                    label: '${_silenceAutoSendSec}s',
-                    value: _silenceAutoSendSec.toDouble(),
-                    onChanged: (v) => setState(() => _silenceAutoSendSec = v.round()),
-                    onChangeEnd: (v) async {
-                      final secs = v.round();
-                      final prefs = await SharedPreferences.getInstance();
-                      await prefs.setInt('silence_auto_send_sec', secs);
-                      await _pushCaptureOptions();
-                    },
-                  ),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Announce on speaker'),
-                  subtitle: const Text('Speak inbox knocks even without earbuds'),
-                  value: _allowSpeakerKnocks,
-                  onChanged: (val) async {
-                    setState(() => _allowSpeakerKnocks = val);
-                    final prefs = await SharedPreferences.getInstance();
-                    await prefs.setBool('allow_speaker_knocks', val);
-                    await _pushCaptureOptions();
-                  },
-                ),
+                ..._buildVoiceOptionsControls(),
               ],
             ),
           ),
@@ -922,6 +1172,41 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               ),
             ),
           ),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: SwitchListTile(
+              key: const Key('developer-mode-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Developer Mode', style: TextStyle(fontWeight: FontWeight.bold)),
+              subtitle: const Text('Show technical Cockpit controls, sound cues, diagnostics, and flight recorder'),
+              value: _developerMode,
+              onChanged: (val) async {
+                setState(() {
+                  _developerMode = val;
+                  _tab = val ? 3 : 2;
+                });
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setBool('developer_mode', val);
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Voice Defaults', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 4),
+                ..._buildVoiceOptionsControls(),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),

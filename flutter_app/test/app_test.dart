@@ -105,7 +105,17 @@ class FakeCockpitBridge implements CockpitBridge {
   Future<void> stopPlayback() async => calls.add('stop');
 
   @override
-  Future<void> stopSession() async => calls.add('session:stop');
+  Future<void> stopSession() async {
+    calls.add('session:stop');
+    _controller.add({
+      'type': 'state',
+      'sessionActive': false,
+      'wsConnected': false,
+      'headsetConnected': true,
+      'mode': 'idle',
+      'outboxCount': 0,
+    });
+  }
 
   @override
   Future<void> syncInboxQueue(List<InboxItem> items) async {}
@@ -116,18 +126,44 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('Voice Cockpit renders tabs and triggers session + cues', (tester) async {
+  testWidgets('Simplified Mode is default with large circle button and Developer Mode toggle', (tester) async {
     final bridge = FakeCockpitBridge();
     await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
     await tester.pump(const Duration(milliseconds: 200));
 
+    // Simplified default view: 3 tabs, no Diagnostics tab.
     expect(find.text('Voice Cockpit'), findsOneWidget);
-    expect(find.text('Arm Voice Session'), findsOneWidget);
+    expect(find.text('Voice'), findsOneWidget);
+    expect(find.text('Inbox'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
+    expect(find.text('Diagnostics'), findsNothing);
+    expect(find.byKey(const Key('simple-main-circle-button')), findsOneWidget);
+    expect(find.text('Start'), findsOneWidget);
 
-    await tester.tap(find.text('Arm Voice Session'));
+    // Tap big circular button to activate and deactivate.
+    await tester.tap(find.byKey(const Key('simple-main-circle-button')));
+    await tester.pump(const Duration(milliseconds: 50));
     await tester.pump();
     expect(bridge.calls, contains('session:start'));
+    expect(find.text('Active'), findsOneWidget);
 
+    await tester.tap(find.byKey(const Key('simple-main-circle-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump();
+    expect(bridge.calls, contains('session:stop'));
+    expect(find.text('Start'), findsOneWidget);
+
+    // Open Settings -> toggle Developer Mode on -> full 4-tab view appears.
+    await tester.tap(find.text('Settings'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('developer-mode-switch')));
+    await tester.pump();
+    expect(find.text('Cockpit'), findsOneWidget);
+    expect(find.text('Diagnostics'), findsOneWidget);
+
+    await tester.tap(find.text('Cockpit'));
+    await tester.pump();
+    expect(find.text('Arm Voice Session'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('Rising Chime'),
       200,
@@ -139,18 +175,18 @@ void main() {
     await tester.pump();
     expect(bridge.calls, contains('cue:rising_chime'));
 
-    await tester.tap(find.text('Inbox'));
-    await tester.pump();
-    expect(find.text('Inbox is clear — no pending briefings.'), findsOneWidget);
-
     await tester.tap(find.text('Diagnostics'));
     await tester.pump();
     expect(find.text('Phase 0 Hardware Spike Suite'), findsOneWidget);
     expect(find.text('Voice Flight Recorder (Last 24h)'), findsOneWidget);
 
+    // Toggle back to Simplified Mode cleanly.
     await tester.tap(find.text('Settings'));
     await tester.pump();
-    expect(find.text('5 Local Reflex Phrases (Hard Cap)'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('developer-mode-switch')));
+    await tester.pump();
+    expect(find.text('Diagnostics'), findsNothing);
+    expect(find.text('Voice'), findsOneWidget);
   });
 
   test('InboxItem parses JSON cleanly', () {
@@ -190,6 +226,11 @@ void main() {
     await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
     await tester.pump(const Duration(milliseconds: 200));
 
+    // Voice defaults now live cleanly inside Settings!
+    await tester.tap(find.text('Settings'));
+    await tester.pump();
+
+    expect(find.text('Voice Defaults'), findsOneWidget);
     expect(find.text('Hands-free auto-listen'), findsOneWidget);
     expect(find.text('Auto-send on silence (10s)'), findsOneWidget);
     expect(find.byKey(const Key('silence-timeout-slider')), findsOneWidget);
@@ -224,7 +265,7 @@ void main() {
     await tester.tap(find.text('Settings'));
     await tester.pump(const Duration(milliseconds: 200));
     expect(find.text('APK Update Available'), findsOneWidget);
-    await tester.tap(find.byKey(const Key('settings-guide-button')));
+    await tester.tap(find.byKey(const Key('appbar-guide-button')));
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.text('Quick User Guide'), findsWidgets);
     expect(find.text('1. Getting Started'), findsOneWidget);
