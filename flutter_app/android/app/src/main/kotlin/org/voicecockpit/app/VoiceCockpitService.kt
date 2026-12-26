@@ -609,7 +609,14 @@ class VoiceCockpitService : Service() {
     private fun handleServerMessage(obj: JSONObject) {
         when (obj.optString("type")) {
             "hello" -> {
-                emitEvent("hello", mapOf("sttReady" to obj.optBoolean("stt_ready"), "ttsReady" to obj.optBoolean("tts_ready")))
+                emitEvent(
+                    "hello",
+                    mapOf(
+                        "sttReady" to obj.optBoolean("stt_ready"),
+                        "ttsReady" to obj.optBoolean("tts_ready"),
+                        "pendingInbox" to obj.optInt("pending_inbox", 0),
+                    ),
+                )
             }
             "stt_partial" -> {
                 lastPartial = obj.optString("text")
@@ -627,6 +634,9 @@ class VoiceCockpitService : Service() {
             }
             "tts_end" -> finishStreamTts()
             "client_cmd" -> handleClientCmd(obj)
+            "inbox_sync" -> {
+                emitEvent("inbox_sync", mapOf("pendingCount" to obj.optInt("pending_count", 0)))
+            }
             "inbox_knock" -> {
                 announcedItemId = obj.optString("item_id")
                 val headline = obj.optString("headline")

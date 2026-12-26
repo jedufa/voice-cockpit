@@ -130,4 +130,19 @@ void main() {
     expect(item.priority, 'high');
     expect(item.toServiceMap()['audio_url'], '/inbox/7/audio');
   });
+
+  testWidgets('inbox_sync bridge event refreshes cleanly and Inbox tab works', (tester) async {
+    final bridge = FakeCockpitBridge();
+    await tester.pumpWidget(VoiceCockpitApp(bridge: bridge));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    bridge._controller.add({'type': 'inbox_sync', 'pendingCount': 1});
+    bridge._controller.add({'type': 'hello', 'pendingInbox': 1});
+    bridge._controller.add({'type': 'state', 'reason': 'ws_connected', 'wsConnected': true, 'sessionActive': true});
+    await tester.pump(const Duration(milliseconds: 100));
+
+    await tester.tap(find.text('Inbox'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Inbox is clear — no pending briefings.'), findsOneWidget);
+  });
 }

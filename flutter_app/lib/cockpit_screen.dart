@@ -91,6 +91,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
   void _handleBridgeEvent(Map<String, Object?> evt) {
     if (!mounted) return;
     final type = (evt['type'] ?? '').toString();
+    var shouldRefresh = false;
     setState(() {
       if (type == 'state') {
         _sessionActive = evt['sessionActive'] == true;
@@ -103,6 +104,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         if (p.isNotEmpty) _partial = p;
         final r = (evt['reply'] ?? '').toString();
         if (r.isNotEmpty) _lastReply = r;
+        if (evt['reason'] == 'ws_connected') shouldRefresh = true;
+      } else if (type == 'hello' || type == 'inbox_sync') {
+        shouldRefresh = true;
       } else if (type == 'partial') {
         _partial = (evt['text'] ?? '').toString();
       } else if (type == 'reply') {
@@ -112,10 +116,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       } else if (type == 'turn_result') {
         _lastReply = (evt['reply'] ?? '').toString();
         _statusNotice = 'Lane ${evt['lane']} • ${(evt['totalMs'] as num?)?.round() ?? 0} ms';
-        unawaited(_refreshFlightsAndInbox());
+        shouldRefresh = true;
       } else if (type == 'inbox_knock') {
         _statusNotice = 'Inbox knock: ${evt['headline']}';
-        unawaited(_refreshFlightsAndInbox());
+        shouldRefresh = true;
       } else if (type == 'watchdog_timeout') {
         _statusNotice = '1s watchdog triggered: ${evt['reason']}';
       } else if (type == 'media_button' || type == 'focus') {
@@ -123,6 +127,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
         if (_eventLog.length > 20) _eventLog.removeLast();
       }
     });
+    if (shouldRefresh) {
+      unawaited(_refreshFlightsAndInbox());
+    }
   }
 
   Future<void> _refreshAll() async {
@@ -250,7 +257,12 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
       body: SafeArea(child: body),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (idx) => setState(() => _tab = idx),
+        onDestinationSelected: (idx) {
+          setState(() => _tab = idx);
+          if (idx == 1 || idx == 2) {
+            unawaited(_refreshFlightsAndInbox());
+          }
+        },
         destinations: [
           const NavigationDestination(icon: Icon(Icons.mic), label: 'Cockpit'),
           NavigationDestination(
@@ -443,65 +455,79 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen> {
 
   Widget _buildInboxTab() {
     if (_inbox.isEmpty) {
-      return const Center(child: Text('Inbox is clear — no pending briefings.'));
+      return RefreshIndicator(
+        onRefresh: _refreshFlightsAndInbox,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(24),
+          children: const [
+            SizedBox(height: 120),
+            Center(child: Text('Inbox is clear — no pending briefings.')),
+          ],
+        ),
+      );
     }
-    return ListView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: _inbox.length,
-      itemBuilder: (ctx, i) {
-        final item = _inbox[i];
-        return Card(
-          margin: const EdgeInsets.only(bottom: 12),
-          child: ExpansionTile(
-            title: Text(item.headline, style: const TextStyle(fontWeight: FontWeight.w600)),
-            subtitle: Text('${item.taskName} • ${item.status} • ${item.priority}'),
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(item.briefingText),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        FilledButton.tonalIcon(
-                          onPressed: () => widget.bridge.playInboxAudio(
-                            item.id.toString(),
-                            item.audioUrl,
-                            item.headline,
+    return RefreshIndicator(
+      onRefresh: _refreshFlightsAndInbox,
+      child: ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        itemCount: _inbox.length,
+        itemBuilder: (ctx, i) {
+          final item = _inbox[i];
+          return Card(
+            margin: const EdgeInsets.only(bottom: 12),
+            child: ExpansionTile(
+              title: Text(item.headline, style: const TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: Text('${item.taskName} • ${item.status} • ${item.priority}'),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(item.briefingText),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          FilledButton.tonalIcon(
+                            onPressed: () => widget.bridge.playInboxAudio(
+                              item.id.toString(),
+                              item.audioUrl,
+                              item.headline,
+                            ),
+                            icon: const Icon(Icons.play_arrow),
+                            label: const Text('Play'),
                           ),
-                          icon: const Icon(Icons.play_arrow),
-                          label: const Text('Play'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () => widget.bridge.seekPlayback(-30),
-                          icon: const Icon(Icons.replay_30),
-                          label: const Text('-30s'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () => widget.bridge.playNextInbox(),
-                          icon: const Icon(Icons.skip_next),
-                          label: const Text('Next'),
-                        ),
-                        TextButton.icon(
-                          onPressed: () async {
-                            await _api.archiveInbox(item.id);
-                            await _refreshFlightsAndInbox();
-                          },
-                          icon: const Icon(Icons.archive_outlined),
-                          label: const Text('Archive'),
-                        ),
-                      ],
-                    ),
-                  ],
+                          OutlinedButton.icon(
+                            onPressed: () => widget.bridge.seekPlayback(-30),
+                            icon: const Icon(Icons.replay_30),
+                            label: const Text('-30s'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => widget.bridge.playNextInbox(),
+                            icon: const Icon(Icons.skip_next),
+                            label: const Text('Next'),
+                          ),
+                          TextButton.icon(
+                            onPressed: () async {
+                              await _api.archiveInbox(item.id);
+                              await _refreshFlightsAndInbox();
+                            },
+                            icon: const Icon(Icons.archive_outlined),
+                            label: const Text('Archive'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
-          ),
-        );
-      },
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 
