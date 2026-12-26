@@ -6,7 +6,7 @@ Standalone prototype of an **eyes-free, hands-free personal voice terminal** pai
 - **Zero-VRAM Server AI Stack** (leaves the GPU undisturbed for `other local models`):
   - **Streaming CPU STT**: `sherpa-onnx` Zipformer English int8 transducer (`runtime/models/stt/`) with hotword boosting from `vocab.txt`
   - **Streaming CPU TTS**: `piper-tts` (`en_US-lessac-medium.onnx`) sentence-by-sentence streaming + pre-rendered `.wav` inbox briefings (HTTP Range seekable)
-  - **Front-Desk Router**: Deterministic **Lane 0** fast-path (<5ms) + CPU-only Ollama (`qwen3.5:4b-q4_K_M`, `think=false`, `num_gpu=0`) with heuristic fallback
+  - **Front-Desk Router**: Deterministic **Lane 0** fast-path (<5ms) + persistent warm `agy` **Helium instant** (`gemini-helium-low`, `stream-json`, no tools) with direct conversational reply lane and heuristic fallback
   - **Lane B Whitelisted Scripts**: `server_status`, `list_repos`, `git_status_all`, `read_file_excerpt`, `inbox_summary`, `time_check`, plus `deploy_staging` (`undo_5s`) and `external_action_demo` (`hard_yn`) Safety Gate demos
   - **Lane C Heavy Workers**: Isolated `agy` / `codex` process groups with `--conversation <uuid>` resume
   - **Deterministic Watchdog**: Pure Python stall/error/rate-limit monitor + spoken briefing generator + anti-spam inbox batching
@@ -42,6 +42,6 @@ Open **`http://<your-vpn-ip>:8820/update`** on your phone to install or update t
 |---|---|---|
 | `VOICE_COCKPIT_PORT` | `8820` | HTTP + WebSocket port |
 | `VOICE_COCKPIT_STATE_DIR` | `~/.local/state/voice-cockpit` | SQLite DB, audio cache, `vocab.txt`, `rules.md` |
-| `VOICE_ROUTER_PROVIDER` | `ollama` | `ollama`, `api`, or `heuristic` |
-| `VOICE_ROUTER_MODEL` | `qwen3.5:4b-q4_K_M` | Front-Desk AI model |
-| `VOICE_ROUTER_TIMEOUT_S` | `1.8` | Timeout before heuristic fallback |
+| `VOICE_ROUTER_PROVIDER` | `agy_helium` | `agy_helium`, `api`, `heuristic`, or `ollama` |
+| `VOICE_ROUTER_MODEL` | `gemini-helium-low` | Front-Desk AI model |
+| `VOICE_ROUTER_TIMEOUT_S` | `6.0` | Timeout before heuristic fallback |

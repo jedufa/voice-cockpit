@@ -124,12 +124,14 @@ def create_app(
   @asynccontextmanager
   async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     svc.store.recover_orphaned_jobs()
+    svc.router.warm_start()
     svc.watchdog.start(asyncio.get_running_loop())
     try:
       yield
     finally:
       await svc.watchdog.stop()
       svc.workers.cancel_all()
+      svc.router.close()
 
   app = FastAPI(title="voice-cockpit", version=__version__, lifespan=lifespan)
   app.state.services = svc
@@ -149,6 +151,7 @@ def create_app(
       "tts_sample_rate": svc.tts.sample_rate,
       "router_provider": svc.settings.router_provider,
       "router_model": svc.settings.router_model,
+      "router_warm": svc.router.is_warm,
       "agy_available": bool(find_agy_binary()),
       "codex_available": bool(find_codex_binary()),
       "connected_clients": svc.hub.connected_count if svc.hub else 0,

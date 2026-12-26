@@ -155,3 +155,110 @@ async def test_ollama_zero_gpu_payload_and_fallback(tmp_path: Path, monkeypatch:
   d_fb = await router.route("build a dark mode toggle for the dashboard", {"mode": "idle"})
   assert d_fb.provider == "heuristic"
   assert d_fb.lane == "laneC"
+
+
+@pytest.mark.asyncio
+async def test_default_settings_use_agy_helium() -> None:
+  cfg = Settings()
+  assert cfg.router_provider == "agy_helium"
+  assert cfg.router_model == "gemini-helium-low"
+  assert cfg.router_timeout_s == 6.0
+
+
+@pytest.mark.asyncio
+async def test_helium_router_direct_laneB_compound_and_fallback(tmp_path: Path) -> None:
+  responses: list[str | None] = []
+  prompts: list[str] = []
+
+  class FakeHelium:
+    is_warm = True
+
+    def warm_start(self) -> None:
+      pass
+
+    def close(self) -> None:
+      pass
+
+    async def route_prompt(self, prompt_text: str, timeout_s: float) -> str | None:
+      prompts.append(prompt_text)
+      return responses.pop(0) if responses else None
+
+  settings = Settings(
+    state_dir=tmp_path,
+    scan_root=tmp_path,
+    router_provider="agy_helium",
+    router_model="gemini-helium-low",
+    router_timeout_s=6.0,
+  )
+  store = VoiceStateStore(settings.db_path)
+  cl = CorrectionLog(
+    vocab_path=settings.vocab_path,
+    rules_path=settings.rules_path,
+    history_path=settings.corrections_history_path,
+    scan_root=tmp_path,
+  )
+  scripts = ScriptRegistry(
+    ScriptContext(
+      store=store,
+      scan_root=tmp_path,
+      started_at=time.time() - 60,
+      active_workers_count=lambda: 0,
+    )
+  )
+  router = FrontDeskRouter(
+    settings=settings,
+    store=store,
+    correction_log=cl,
+    scripts=scripts,
+    helium_client=FakeHelium(),  # type: ignore[arg-type]
+  )
+
+  # 1. Direct conversational reply (empty actions accepted!)
+  responses.append(
+    json.dumps({"lane": "direct", "actions": [], "spoken_reply": "Yes, I am here and listening.", "cue": ""})
+  )
+  d_direct = await router.route("Hey, is anyone there?", {"mode": "idle"})
+  assert d_direct.provider == "agy_helium:gemini-helium-low"
+  assert d_direct.lane == "direct"
+  assert d_direct.actions == []
+  assert "listening" in d_direct.spoken_reply
+  assert "Do NOT call any tools" in prompts[0]
+
+  # 2. Lane B script routing
+  responses.append(
+    json.dumps(
+      {
+        "lane": "laneB",
+        "actions": [{"type": "script", "name": "git_status_all", "args": {}}],
+        "spoken_reply": "",
+        "cue": "",
+      }
+    )
+  )
+  d_b = await router.route("check which repos are dirty", {"mode": "idle"})
+  assert d_b.lane == "laneB"
+  assert d_b.actions[0]["name"] == "git_status_all"
+
+  # 3. Compound Lane A + Lane C routing
+  responses.append(
+    json.dumps(
+      {
+        "lane": "laneC",
+        "actions": [
+          {"type": "client_cmd", "cmd": "archive", "item_id": 4},
+          {"type": "spawn_worker", "task_name": "Fix auth", "prompt": "Fix the login bug", "repo": "", "resume_last": False},
+        ],
+        "spoken_reply": "",
+        "cue": "rising_chime",
+      }
+    )
+  )
+  d_comp = await router.route("Archive item 4 and fix the login bug", {"mode": "playing", "current_item_id": 4})
+  assert d_comp.lane == "laneC"
+  assert [a["type"] for a in d_comp.actions] == ["client_cmd", "spawn_worker"]
+
+  # 4. Fallback to heuristic when Helium returns None
+  responses.append(None)
+  d_fb = await router.route("build a new chart component", {"mode": "idle"})
+  assert d_fb.provider == "heuristic"
+  assert d_fb.lane == "laneC"

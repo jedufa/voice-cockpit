@@ -20,13 +20,14 @@ class Settings:
   artifacts_dir: Path = field(default_factory=lambda: REPO_ROOT / "runtime" / "artifacts")
   scan_root: Path = field(default_factory=Path.home)
 
-  # Front-Desk router config (defaults to zero-GPU Ollama qwen3.5:4b with think=false).
-  router_provider: str = "ollama"  # ollama | api | heuristic
+  # Front-Desk router config (defaults to persistent warm agy Helium instant router).
+  router_provider: str = "agy_helium"  # agy_helium | api | heuristic | ollama
   router_ollama_url: str = "http://127.0.0.1:11434"
-  router_model: str = "qwen3.5:4b-q4_K_M"
+  router_model: str = "gemini-helium-low"
   router_api_url: str = ""
   router_api_key: str = ""
-  router_timeout_s: float = 1.8
+  router_timeout_s: float = 6.0
+  router_max_turns_before_recycle: int = 40
 
   # STT / TTS settings
   stt_model_name: str = "sherpa-onnx-streaming-zipformer-en-2023-06-26"
@@ -110,9 +111,9 @@ def load_settings() -> Settings:
     os.environ.get("VOICE_COCKPIT_SCAN_ROOT", "").strip() or Path.home()
   ).expanduser().resolve()
 
-  provider = os.environ.get("VOICE_ROUTER_PROVIDER", "ollama").strip().lower()
-  if provider not in {"ollama", "api", "heuristic"}:
-    provider = "ollama"
+  provider = os.environ.get("VOICE_ROUTER_PROVIDER", "agy_helium").strip().lower()
+  if provider not in {"agy_helium", "api", "heuristic", "ollama"}:
+    provider = "agy_helium"
 
   return Settings(
     host=os.environ.get("VOICE_COCKPIT_HOST", "0.0.0.0").strip() or "0.0.0.0",
@@ -123,10 +124,13 @@ def load_settings() -> Settings:
     scan_root=scan_root,
     router_provider=provider,
     router_ollama_url=os.environ.get("VOICE_ROUTER_OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
-    router_model=os.environ.get("VOICE_ROUTER_MODEL", "qwen3.5:4b-q4_K_M").strip() or "qwen3.5:4b-q4_K_M",
+    router_model=os.environ.get("VOICE_ROUTER_MODEL", "gemini-helium-low").strip() or "gemini-helium-low",
     router_api_url=os.environ.get("VOICE_ROUTER_API_URL", "").strip(),
     router_api_key=os.environ.get("VOICE_ROUTER_API_KEY", "").strip(),
-    router_timeout_s=float(os.environ.get("VOICE_ROUTER_TIMEOUT_S", "1.8") or "1.8"),
+    router_timeout_s=float(os.environ.get("VOICE_ROUTER_TIMEOUT_S", "6.0") or "6.0"),
+    router_max_turns_before_recycle=max(
+      1, int(os.environ.get("VOICE_ROUTER_MAX_TURNS", "40") or "40")
+    ),
     stt_model_name=os.environ.get(
       "VOICE_STT_MODEL_NAME", "sherpa-onnx-streaming-zipformer-en-2023-06-26"
     ).strip(),

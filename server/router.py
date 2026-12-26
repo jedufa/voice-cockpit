@@ -1,12 +1,18 @@
-"""Front-Desk Router: Lane 0 deterministic fast-path + zero-GPU Ollama/API AI router."""
+"""Front-Desk Router: Lane 0 deterministic fast-path + persistent warm agy Helium instant router."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import re
+import signal
+import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,13 +21,14 @@ from .config import Settings
 from .correction_log import CorrectionLog, extract_rule_from_utterance
 from .scripts_lane import ScriptRegistry
 from .state import VoiceStateStore
+from .workers import find_agy_binary, terminate_process_group
 
 log = logging.getLogger(__name__)
 
 
 @dataclass
 class RouterDecision:
-  lane: str  # lane0 | laneA | laneB | laneC | correction | confirm
+  lane: str  # lane0 | direct | laneA | laneB | laneC | correction | confirm
   actions: list[dict[str, Any]] = field(default_factory=list)
   spoken_reply: str = ""
   cue: str = ""  # rising_chime | inbox_knock | soft_tick | offline_double_beep | ""
@@ -62,8 +69,206 @@ def _derive_task_name(prompt: str) -> str:
   return label[0].upper() + label[1:]
 
 
+class AgyHeliumRouterClient:
+  """Persistent warm agy stream-json process running gemini-helium-low for instant routing."""
+
+  def __init__(
+    self,
+    *,
+    model: str = "gemini-helium-low",
+    cwd: Path | None = None,
+    max_turns_before_recycle: int = 40,
+  ) -> None:
+    self.model = model or "gemini-helium-low"
+    self.cwd = Path(cwd) if cwd else Path.home()
+    self.max_turns_before_recycle = max(1, int(max_turns_before_recycle))
+    self._proc: subprocess.Popen[str] | None = None
+    self._turns = 0
+    self._warm = False
+    self._thread_lock = threading.Lock()
+    self._async_lock: asyncio.Lock | None = None
+    self._async_lock_loop: asyncio.AbstractEventLoop | None = None
+    self._closed = False
+
+  @property
+  def is_warm(self) -> bool:
+    proc = self._proc
+    return bool(self._warm and proc is not None and proc.poll() is None)
+
+  def _get_async_lock(self) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    if self._async_lock is None or self._async_lock_loop is not loop:
+      self._async_lock = asyncio.Lock()
+      self._async_lock_loop = loop
+    return self._async_lock
+
+  def _ensure_started_sync(self, init_timeout_s: float = 8.0) -> bool:
+    if self._closed:
+      return False
+    if self._proc is not None and self._proc.poll() is None and self._turns < self.max_turns_before_recycle:
+      return True
+    self._stop_proc_sync()
+    binary = find_agy_binary()
+    if not binary:
+      log.warning("agy binary not found; AgyHeliumRouterClient unavailable")
+      return False
+    self.cwd.mkdir(parents=True, exist_ok=True)
+    cmd = [
+      binary,
+      "--model",
+      self.model,
+      "--disable-slash-commands",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+    ]
+    try:
+      proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=str(self.cwd),
+        bufsize=1,
+        start_new_session=True,
+      )
+    except Exception as exc:
+      log.warning("Failed to start agy Helium router: %s", exc)
+      return False
+
+    self._proc = proc
+    self._turns = 0
+    self._warm = False
+
+    # Wait for the init event so turn 1 is warm and ready.
+    init_ok = self._readline_until_event_sync(proc, target_event="init", timeout_s=init_timeout_s)
+    if init_ok is not None:
+      self._warm = True
+      log.info("Warmed persistent agy Helium router (%s, pid=%d)", self.model, proc.pid)
+      return True
+    log.warning("agy Helium router failed to emit init within %.1fs; terminating", init_timeout_s)
+    self._stop_proc_sync()
+    return False
+
+  @staticmethod
+  def _readline_until_event_sync(
+    proc: subprocess.Popen[str],
+    *,
+    target_event: str,
+    timeout_s: float,
+  ) -> dict[str, Any] | None:
+    result_box: list[dict[str, Any] | None] = [None]
+    done = threading.Event()
+
+    def reader() -> None:
+      try:
+        assert proc.stdout is not None
+        while True:
+          line = proc.stdout.readline()
+          if not line:
+            break
+          raw = line.strip()
+          if not raw:
+            continue
+          try:
+            evt = json.loads(raw)
+          except Exception:
+            continue
+          if isinstance(evt, dict) and evt.get("event") == target_event:
+            result_box[0] = evt
+            break
+      except Exception:
+        pass
+      finally:
+        done.set()
+
+    t = threading.Thread(target=reader, name="helium-router-read", daemon=True)
+    t.start()
+    if not done.wait(timeout=max(0.5, timeout_s)):
+      return None
+    return result_box[0]
+
+  def _route_prompt_sync(self, prompt_text: str, timeout_s: float) -> str | None:
+    with self._thread_lock:
+      if not self._ensure_started_sync(init_timeout_s=min(8.0, max(3.0, timeout_s))):
+        return None
+      proc = self._proc
+      if proc is None or proc.stdin is None or proc.stdout is None or proc.poll() is not None:
+        return None
+      payload = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False)
+      try:
+        proc.stdin.write(payload + "\n")
+        proc.stdin.flush()
+      except Exception as exc:
+        log.warning("Failed writing to agy Helium router stdin (%s); recycling", exc)
+        self._stop_proc_sync()
+        return None
+
+      evt = self._readline_until_event_sync(proc, target_event="result", timeout_s=timeout_s)
+      if evt is None:
+        log.warning("agy Helium router timed out after %.1fs or exited; recycling", timeout_s)
+        self._stop_proc_sync()
+        return None
+
+      self._turns += 1
+      res = evt.get("result") if isinstance(evt.get("result"), dict) else {}
+      status = str(res.get("status") or "").upper()
+      if status and status != "SUCCESS":
+        log.warning("agy Helium router returned status=%s err=%s", status, res.get("error", ""))
+        return None
+      response = str(res.get("response") or "").strip()
+      if self._turns >= self.max_turns_before_recycle:
+        self._stop_proc_sync()
+      return response or None
+
+  async def route_prompt(self, prompt_text: str, timeout_s: float) -> str | None:
+    async with self._get_async_lock():
+      return await asyncio.to_thread(self._route_prompt_sync, prompt_text, timeout_s)
+
+  def warm_start(self) -> None:
+    """Start and warm the persistent Helium process on a daemon thread."""
+    if self._closed:
+      return
+
+    def _warm() -> None:
+      with self._thread_lock:
+        self._ensure_started_sync(init_timeout_s=10.0)
+
+    threading.Thread(target=_warm, name="helium-router-warm", daemon=True).start()
+
+  def _stop_proc_sync(self) -> None:
+    self._warm = False
+    proc = self._proc
+    self._proc = None
+    self._turns = 0
+    if proc is None:
+      return
+    try:
+      if proc.stdin:
+        proc.stdin.close()
+    except Exception:
+      pass
+    try:
+      if proc.poll() is None:
+        terminate_process_group(proc, graceful_signal=signal.SIGTERM)
+    except Exception:
+      pass
+    try:
+      if proc.stdout:
+        proc.stdout.close()
+    except Exception:
+      pass
+
+  def close(self) -> None:
+    self._closed = True
+    with self._thread_lock:
+      self._stop_proc_sync()
+
+
 class FrontDeskRouter:
-  """Routes voice transcripts across Lane 0, A (client control), B (scripts), C (workers), and Correction Log."""
+  """Routes voice transcripts across Lane 0, direct replies, A (control), B (scripts), C (workers), and Correction Log."""
 
   def __init__(
     self,
@@ -72,11 +277,36 @@ class FrontDeskRouter:
     store: VoiceStateStore,
     correction_log: CorrectionLog,
     scripts: ScriptRegistry,
+    helium_client: AgyHeliumRouterClient | None = None,
   ) -> None:
     self.settings = settings
     self.store = store
     self.correction_log = correction_log
     self.scripts = scripts
+    if helium_client is not None:
+      self.helium_client: AgyHeliumRouterClient | None = helium_client
+    elif settings.router_provider == "agy_helium":
+      self.helium_client = AgyHeliumRouterClient(
+        model=settings.router_model,
+        cwd=settings.state_dir,
+        max_turns_before_recycle=settings.router_max_turns_before_recycle,
+      )
+    else:
+      self.helium_client = None
+
+  @property
+  def is_warm(self) -> bool:
+    if self.helium_client is not None:
+      return self.helium_client.is_warm
+    return True
+
+  def warm_start(self) -> None:
+    if self.helium_client is not None:
+      self.helium_client.warm_start()
+
+  def close(self) -> None:
+    if self.helium_client is not None:
+      self.helium_client.close()
 
   async def route(
     self,
@@ -110,13 +340,15 @@ class FrontDeskRouter:
       lane0.router_ms = (time.monotonic() - t0) * 1000.0
       return lane0
 
-    # 3. Lane 1: fast Front-Desk AI (zero-GPU Ollama or API) with heuristic fallback.
+    # 3. Lane 1: fast Front-Desk AI (persistent warm agy Helium instant by default).
     relevant_rules = self.correction_log.retrieve_relevant_rules(text, state, top_k=8)
     ai_decision: RouterDecision | None = None
-    if self.settings.router_provider == "ollama":
-      ai_decision = await self._route_ollama(text, state, relevant_rules)
+    if self.settings.router_provider == "agy_helium" and self.helium_client is not None:
+      ai_decision = await self._route_helium(text, state, relevant_rules)
     elif self.settings.router_provider == "api" and self.settings.router_api_url:
       ai_decision = await self._route_openai_compat_api(text, state, relevant_rules)
+    elif self.settings.router_provider == "ollama":
+      ai_decision = await self._route_ollama(text, state, relevant_rules)
 
     if ai_decision is None:
       ai_decision = self._route_heuristic(text, state)
@@ -332,12 +564,14 @@ class FrontDeskRouter:
     inbox_brief = [{"id": i["id"], "task": i["task_name"], "headline": i["headline"]} for i in inbox_items]
     system = (
       "You are the ultra-fast Front-Desk Router for an eyes-free voice terminal. "
-      "Never write long prose or code. Return ONLY valid JSON matching:\n"
-      '{"lane":"laneA|laneB|laneC|correction","actions":[...],"spoken_reply":"short <=20 words","cue":"rising_chime|"}\n'
-      "Action formats:\n"
+      "CRITICAL: Do NOT call any tools, do NOT inspect files, and do NOT write code. "
+      "Respond immediately in 1 turn with ONLY valid JSON matching:\n"
+      '{"lane":"direct|laneA|laneB|laneC|correction","actions":[...],"spoken_reply":"short <=25 words","cue":"rising_chime|"}\n'
+      "Rules:\n"
+      '- Use "lane":"direct" with "actions":[] and a concise natural "spoken_reply" for greetings ("is anyone there?"), quick questions, or clarifications — NEVER spawn a heavy Lane C worker for a greeting or simple chat.\n'
       '- Lane A phone control: {"type":"client_cmd","cmd":"stop|resume|next|repeat|seek|archive|play_item|defer_item|read_full|extend_session","delta_sec":-30,"item_id":null}\n'
       '- Lane B deterministic script: {"type":"script","name":"<script_name>","args":{}}\n'
-      '- Lane C heavy terminal worker: {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","resume_last":false}\n'
+      '- Lane C heavy terminal worker (ONLY for genuine multi-step coding, file editing, builds, or repo tasks): {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","resume_last":false}\n'
       '- Correction: {"type":"record_correction","rule":"concise rule"}\n'
       "You may emit multiple actions for compound commands (e.g. archive + spawn_worker).\n"
       f"Available scripts: {json.dumps(self.scripts.catalog())}\n"
@@ -353,6 +587,20 @@ class FrontDeskRouter:
       ensure_ascii=False,
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+  async def _route_helium(
+    self,
+    transcript: str,
+    state: dict[str, Any],
+    relevant_rules: list[str],
+  ) -> RouterDecision | None:
+    assert self.helium_client is not None
+    msgs = self._build_router_prompt(transcript, state, relevant_rules)
+    prompt = f"{msgs[0]['content']}\n\nInput JSON:\n{msgs[1]['content']}\n\nReturn ONLY raw JSON (no markdown fences)."
+    raw = await self.helium_client.route_prompt(prompt, timeout_s=self.settings.router_timeout_s)
+    if not raw:
+      return None
+    return self._parse_ai_json(raw, provider=f"agy_helium:{self.settings.router_model}")
 
   async def _route_ollama(
     self,
@@ -430,19 +678,38 @@ class FrontDeskRouter:
         return None
     if not isinstance(obj, dict):
       return None
-    actions = obj.get("actions")
-    if not isinstance(actions, list) or not actions:
-      return None
-    clean_actions = [a for a in actions if isinstance(a, dict) and a.get("type")]
+    lane = str(obj.get("lane") or "").strip()
+    spoken_reply = str(obj.get("spoken_reply") or "").strip()
+    raw_actions = obj.get("actions")
+    clean_actions = (
+      [a for a in raw_actions if isinstance(a, dict) and a.get("type")]
+      if isinstance(raw_actions, list)
+      else []
+    )
+    if lane == "direct" and spoken_reply:
+      return RouterDecision(
+        lane="direct",
+        actions=[],
+        spoken_reply=spoken_reply,
+        cue=str(obj.get("cue") or "").strip(),
+        provider=provider,
+      )
     if not clean_actions:
+      if spoken_reply:
+        return RouterDecision(
+          lane="direct",
+          actions=[],
+          spoken_reply=spoken_reply,
+          cue=str(obj.get("cue") or "").strip(),
+          provider=provider,
+        )
       return None
-    lane = str(obj.get("lane") or "laneB").strip()
-    if lane not in {"lane0", "laneA", "laneB", "laneC", "correction", "confirm"}:
+    if lane not in {"lane0", "direct", "laneA", "laneB", "laneC", "correction", "confirm"}:
       lane = "laneB"
     return RouterDecision(
       lane=lane,
       actions=clean_actions,
-      spoken_reply=str(obj.get("spoken_reply") or "").strip(),
+      spoken_reply=spoken_reply,
       cue=str(obj.get("cue") or "").strip(),
       provider=provider,
     )
