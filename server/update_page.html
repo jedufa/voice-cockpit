@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice Cockpit APK</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1419;
+      --panel: #182028;
+      --ink: #ecf2f7;
+      --muted: #93a3b1;
+      --line: #2b3844;
+      --accent: #38bdf8;
+      --accent-dark: #0284c7;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    main { width: min(680px, calc(100vw - 24px)); margin: 0 auto; padding: 24px 0 36px; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 20px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.35rem; }
+    p { margin: 0; color: var(--muted); line-height: 1.45; }
+    .status {
+      margin: 14px 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, .12);
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .status.error { background: rgba(248, 113, 113, .12); color: var(--danger); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+    a.button, button {
+      appearance: none;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px 16px;
+      background: var(--accent-dark);
+      color: #fff;
+      text-decoration: none;
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.secondary { background: transparent; color: var(--ink); }
+    button:disabled { opacity: .5; cursor: wait; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; margin: 14px 0 0; font-size: .92rem; }
+    dt { font-weight: 700; }
+    dd { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+    pre {
+      margin: 14px 0 0;
+      max-height: 320px;
+      overflow: auto;
+      padding: 12px;
+      border-radius: 10px;
+      background: #0a0e12;
+      color: #dce6ef;
+      font: .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>Voice Cockpit APK</h1>
+    <p>Install or update the Voice Cockpit Android prototype over your private VPN.</p>
+    <div id="status" class="status">Checking APK...</div>
+    <div class="actions">
+      <a id="download" class="button" href="/apk" download="voice-cockpit-release.apk">Download APK</a>
+      <button id="build" class="secondary" type="button">Rebuild APK</button>
+    </div>
+    <dl>
+      <dt>File</dt><dd id="meta-name">-</dd>
+      <dt>Size</dt><dd id="meta-size">-</dd>
+      <dt>Build ID</dt><dd id="meta-build-id">-</dd>
+      <dt>Built</dt><dd id="meta-built">-</dd>
+      <dt>SHA-256</dt><dd id="meta-sha">-</dd>
+      <dt>Server URL</dt><dd id="meta-url">-</dd>
+    </dl>
+    <pre id="build-log" hidden></pre>
+  </section>
+</main>
+<script>
+const statusEl = document.getElementById("status");
+const downloadEl = document.getElementById("download");
+const buildBtn = document.getElementById("build");
+const logEl = document.getElementById("build-log");
+let pollTimer = null;
+
+function fmtSize(b) { return b ? (b / (1024 * 1024)).toFixed(2) + " MB" : "-"; }
+
+async function refreshManifest() {
+  document.getElementById("meta-url").textContent = window.location.origin;
+  try {
+    const res = await fetch("/apk/manifest");
+    const data = await res.json();
+    if (data.available) {
+      statusEl.textContent = "Ready to download — installs directly over existing prototype.";
+      statusEl.className = "status";
+      downloadEl.style.pointerEvents = "auto";
+      downloadEl.style.opacity = "1";
+      document.getElementById("meta-name").textContent = data.apk_name || "voice-cockpit-release.apk";
+      document.getElementById("meta-size").textContent = fmtSize(data.size_bytes);
+      document.getElementById("meta-build-id").textContent = data.build_id || "-";
+      document.getElementById("meta-built").textContent = data.built_at || "-";
+      document.getElementById("meta-sha").textContent = (data.sha256 || "").slice(0, 16) + "…";
+    } else {
+      statusEl.textContent = "APK not built yet. Tap Rebuild APK below.";
+      statusEl.className = "status error";
+      downloadEl.style.pointerEvents = "none";
+      downloadEl.style.opacity = ".45";
+    }
+    if (data.build && data.build.running) {
+      showBuildState(data.build);
+      startPolling();
+    }
+  } catch (err) {
+    statusEl.textContent = "Could not load APK manifest: " + err;
+    statusEl.className = "status error";
+  }
+}
+
+function showBuildState(build) {
+  buildBtn.disabled = !!build.running;
+  logEl.hidden = false;
+  logEl.textContent = build.output || "Building...";
+  logEl.scrollTop = logEl.scrollHeight;
+  if (build.running) {
+    statusEl.textContent = "Building release APK...";
+    statusEl.className = "status";
+  } else if (build.status === "succeeded") {
+    statusEl.textContent = "Build succeeded — ready to download.";
+    statusEl.className = "status";
+  } else if (build.status === "failed") {
+    statusEl.textContent = "Build failed: " + (build.error || "see log");
+    statusEl.className = "status error";
+  }
+}
+
+function startPolling() {
+  if (pollTimer) return;
+  pollTimer = setInterval(async () => {
+    try {
+      const res = await fetch("/apk/build-status");
+      const data = await res.json();
+      showBuildState(data);
+      if (!data.running) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        refreshManifest();
+      }
+    } catch (_) {}
+  }, 1500);
+}
+
+buildBtn.addEventListener("click", async () => {
+  buildBtn.disabled = true;
+  try {
+    const res = await fetch("/apk/build", { method: "POST" });
+    const data = await res.json();
+    showBuildState(data);
+    startPolling();
+  } catch (err) {
+    buildBtn.disabled = false;
+    statusEl.textContent = "Failed to start build: " + err;
+    statusEl.className = "status error";
+  }
+});
+
+refreshManifest();
+</script>
+</body>
+</html>
