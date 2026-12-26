@@ -549,9 +549,11 @@ class VoiceCockpitService : Service() {
         }
     }
 
-    fun stopPlayback() {
-        autoListenPausedByUser = true
-        cancelAutoListen()
+    fun stopPlayback(pauseAutoListen: Boolean = true) {
+        if (pauseAutoListen) {
+            autoListenPausedByUser = true
+            cancelAutoListen()
+        }
         playbackGen.incrementAndGet()
         playbackRunning.set(false)
         streamStoppedByUser = true
@@ -584,7 +586,8 @@ class VoiceCockpitService : Service() {
 
     fun playInboxAudio(itemId: String, audioUrl: String, headline: String) {
         stopCapture(send = false)
-        stopPlayback()
+        stopPlayback(pauseAutoListen = false)
+        streamStoppedByUser = false
         val myGen = playbackGen.incrementAndGet()
         currentItemId = itemId
         setMode(CockpitMode.PLAYING_BRIEFING)
@@ -720,7 +723,7 @@ class VoiceCockpitService : Service() {
         if (recording.get()) {
             closeMicAfterServerFinalize(null)
         }
-        stopPlayback()
+        stopPlayback(pauseAutoListen = false)
         streamStoppedByUser = false
         val myGen = playbackGen.incrementAndGet()
         streamSampleRate = sampleRate
