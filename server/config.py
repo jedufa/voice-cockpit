@@ -20,13 +20,12 @@ class Settings:
   artifacts_dir: Path = field(default_factory=lambda: REPO_ROOT / "runtime" / "artifacts")
   scan_root: Path = field(default_factory=Path.home)
 
-  # Front-Desk router config (defaults to persistent warm agy Helium instant router).
-  router_provider: str = "agy_helium"  # agy_helium | api | heuristic | ollama
-  router_ollama_url: str = "http://127.0.0.1:11434"
-  router_model: str = "gemini-helium-low"
+  # Front-Desk router config.
+  router_provider: str = "codex"  # codex | agy_helium | api | heuristic
+  router_model: str = "gpt-6-luna"
   router_api_url: str = ""
   router_api_key: str = ""
-  router_timeout_s: float = 6.0
+  router_timeout_s: float = 60.0
   router_max_turns_before_recycle: int = 40
 
   # STT / TTS settings
@@ -40,8 +39,13 @@ class Settings:
   worker_timeout_sec: float = 3600.0
   watchdog_interval_sec: float = 2.0
   flight_recorder_retention_sec: float = 24 * 3600.0
-  default_worker_backend: str = "agy"
+  default_worker_backend: str = "codex"
   default_worker_model: str = "gemini-4-neon-high"
+  default_codex_model: str = "gpt-6.1-sol"
+  answer_fallback_models: str = "claude-sonnet-5-5-high,gemini-4-neon-high"
+  codex_reasoning_effort: str = "high"
+  codex_sandbox: str = ""
+  codex_worker_wrapper: str = ""
 
   @property
   def db_path(self) -> Path:
@@ -116,9 +120,9 @@ def load_settings() -> Settings:
     os.environ.get("VOICE_COCKPIT_SCAN_ROOT", "").strip() or Path.home()
   ).expanduser().resolve()
 
-  provider = os.environ.get("VOICE_ROUTER_PROVIDER", "agy_helium").strip().lower()
-  if provider not in {"agy_helium", "api", "heuristic", "ollama"}:
-    provider = "agy_helium"
+  provider = os.environ.get("VOICE_ROUTER_PROVIDER", "codex").strip().lower()
+  if provider not in {"codex", "agy_helium", "api", "heuristic"}:
+    provider = "codex"
 
   return Settings(
     host=os.environ.get("VOICE_COCKPIT_HOST", "127.0.0.1").strip() or "127.0.0.1",
@@ -128,11 +132,10 @@ def load_settings() -> Settings:
     artifacts_dir=artifacts_dir,
     scan_root=scan_root,
     router_provider=provider,
-    router_ollama_url=os.environ.get("VOICE_ROUTER_OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
-    router_model=os.environ.get("VOICE_ROUTER_MODEL", "gemini-helium-low").strip() or "gemini-helium-low",
+    router_model=os.environ.get("VOICE_ROUTER_MODEL", "gpt-6-luna").strip() or "gpt-6-luna",
     router_api_url=os.environ.get("VOICE_ROUTER_API_URL", "").strip(),
     router_api_key=os.environ.get("VOICE_ROUTER_API_KEY", "").strip(),
-    router_timeout_s=float(os.environ.get("VOICE_ROUTER_TIMEOUT_S", "6.0") or "6.0"),
+    router_timeout_s=float(os.environ.get("VOICE_ROUTER_TIMEOUT_S", "60.0") or "60.0"),
     router_max_turns_before_recycle=max(
       1, int(os.environ.get("VOICE_ROUTER_MAX_TURNS", "40") or "40")
     ),
@@ -147,6 +150,13 @@ def load_settings() -> Settings:
     worker_stall_sec=float(os.environ.get("VOICE_WORKER_STALL_SEC", "180") or "180"),
     worker_timeout_sec=float(os.environ.get("VOICE_WORKER_TIMEOUT_SEC", "3600") or "3600"),
     watchdog_interval_sec=float(os.environ.get("VOICE_WATCHDOG_INTERVAL_SEC", "2.0") or "2.0"),
-    default_worker_backend=os.environ.get("VOICE_DEFAULT_BACKEND", "agy").strip().lower() or "agy",
+    default_worker_backend=os.environ.get("VOICE_DEFAULT_BACKEND", "codex").strip().lower() or "codex",
     default_worker_model=os.environ.get("VOICE_DEFAULT_MODEL", "gemini-4-neon-high").strip() or "gemini-4-neon-high",
+    default_codex_model=os.environ.get("VOICE_CODEX_MODEL", "gpt-6.1-sol").strip() or "gpt-6.1-sol",
+    answer_fallback_models=os.environ.get(
+      "VOICE_ANSWER_FALLBACK_MODELS", "claude-sonnet-5-5-high,gemini-4-neon-high"
+    ).strip(),
+    codex_reasoning_effort=os.environ.get("VOICE_CODEX_REASONING_EFFORT", "high").strip() or "high",
+    codex_sandbox=os.environ.get("VOICE_CODEX_SANDBOX", "").strip(),
+    codex_worker_wrapper=os.environ.get("VOICE_CODEX_WRAPPER", "").strip(),
   )

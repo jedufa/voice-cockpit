@@ -70,6 +70,8 @@ class VoiceStateStore:
           repo_root TEXT NOT NULL DEFAULT '',
           backend TEXT NOT NULL DEFAULT 'agy',
           model_id TEXT NOT NULL DEFAULT '',
+          reasoning_effort TEXT NOT NULL DEFAULT '',
+          answer_only INTEGER NOT NULL DEFAULT 0,
           conversation_id TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL DEFAULT 'queued',
           progress TEXT NOT NULL DEFAULT '',
@@ -128,6 +130,11 @@ class VoiceStateStore:
         );
         """
       )
+      columns = {row["name"] for row in conn.execute("PRAGMA table_info(worker_jobs)")}
+      if "answer_only" not in columns:
+        conn.execute("ALTER TABLE worker_jobs ADD COLUMN answer_only INTEGER NOT NULL DEFAULT 0")
+      if "reasoning_effort" not in columns:
+        conn.execute("ALTER TABLE worker_jobs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
 
   # --- Context KV (implicit task/inbox context) ---
 
@@ -235,8 +242,10 @@ class VoiceStateStore:
     repo_root: str = "",
     backend: str = "agy",
     model_id: str = "",
+    reasoning_effort: str = "",
     conversation_id: str = "",
     status: str = "queued",
+    answer_only: bool = False,
   ) -> dict[str, Any]:
     jid = job_id or f"job_{uuid.uuid4().hex[:12]}"
     now = utc_now_iso()
@@ -245,18 +254,20 @@ class VoiceStateStore:
       conn.execute(
         """
         INSERT INTO worker_jobs
-          (job_id, capture_id, task_name, prompt, repo_root, backend, model_id, conversation_id,
+          (job_id, capture_id, task_name, prompt, repo_root, backend, model_id, reasoning_effort, conversation_id, answer_only,
            status, progress, last_progress_at, output_text, error, alerted_stall, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Queued', ?, '', '', 0, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Queued', ?, '', '', 0, ?, ?)
         """,
-        (jid, capture_id, task_name, prompt, repo_root, backend, model_id, conversation_id, status, mono_epoch, now, now),
+        (jid, capture_id, task_name, prompt, repo_root, backend, model_id, reasoning_effort, conversation_id,
+         int(answer_only), status, mono_epoch, now, now),
       )
       row = conn.execute("SELECT * FROM worker_jobs WHERE job_id = ?", (jid,)).fetchone()
-    self.set_context("last_active_job_id", jid)
-    if repo_root:
-      self.set_context("last_repo_root", repo_root)
-    if conversation_id:
-      self.set_context("last_conversation_id", conversation_id)
+    if not answer_only:
+      self.set_context("last_active_job_id", jid)
+      if repo_root:
+        self.set_context("last_repo_root", repo_root)
+      if conversation_id:
+        self.set_context("last_conversation_id", conversation_id)
     return dict(row)
 
   def update_job(
@@ -265,6 +276,7 @@ class VoiceStateStore:
     *,
     status: str | None = None,
     progress: str | None = None,
+    task_name: str | None = None,
     conversation_id: str | None = None,
     output_text: str | None = None,
     error: str | None = None,
@@ -273,6 +285,9 @@ class VoiceStateStore:
   ) -> dict[str, Any] | None:
     fields: list[str] = ["updated_at = ?"]
     params: list[Any] = [utc_now_iso()]
+    if task_name is not None:
+      fields.append("task_name = ?")
+      params.append(task_name)
     if status is not None:
       fields.append("status = ?")
       params.append(status)
@@ -338,6 +353,9 @@ class VoiceStateStore:
         """,
         (now,),
       )
+      conn.execute(
+        "UPDATE captures SET status = 'failed' WHERE status = 'received'"
+      )
       return int(cur.rowcount or 0)
 
   # --- Inbox items ---
@@ -402,6 +420,17 @@ class VoiceStateStore:
         ).fetchall()
       return [dict(r) for r in rows]
 
+  def next_pending_inbox_item(self, *, include_announced: bool = False) -> dict[str, Any] | None:
+    with self._lock, self._connect() as conn:
+      row = conn.execute(
+        """
+        SELECT * FROM inbox_items WHERE status IN ('pending', ?)
+        ORDER BY CASE priority WHEN 'high' THEN 0 ELSE 1 END, id ASC LIMIT 1
+        """,
+        ("announced" if include_announced else "pending",),
+      ).fetchone()
+      return dict(row) if row else None
+
   def update_inbox_status(self, item_id: int, status: str) -> dict[str, Any] | None:
     if status not in {"pending", "announced", "playing", "archived"}:
       raise ValueError(f"Invalid inbox status: {status}")
@@ -417,6 +446,14 @@ class VoiceStateStore:
       if row["conversation_id"]:
         self.set_context("last_conversation_id", str(row["conversation_id"]))
     return dict(row) if row else None
+
+  def update_inbox_audio_path(self, item_id: int, audio_path: str) -> None:
+    now = utc_now_iso()
+    with self._lock, self._connect() as conn:
+      conn.execute(
+        "UPDATE inbox_items SET audio_path = ?, updated_at = ? WHERE id = ?",
+        (audio_path, now, int(item_id)),
+      )
 
   def count_pending_inbox(self) -> int:
     with self._lock, self._connect() as conn:
@@ -487,6 +524,22 @@ class VoiceStateStore:
         "UPDATE pending_confirmations SET status = ? WHERE action_id = ?",
         (status, action_id),
       )
+      row = conn.execute(
+        "SELECT * FROM pending_confirmations WHERE action_id = ?", (action_id,)
+      ).fetchone()
+      return self._confirm_row(row) if row else None
+
+  def claim_confirmation(self, action_id: str, status: str) -> dict[str, Any] | None:
+    """Atomically transition a pending confirmation to status; return None if not pending."""
+    if status not in {"confirmed", "cancelled", "expired", "executed"}:
+      raise ValueError(f"Invalid confirmation status: {status}")
+    with self._lock, self._connect() as conn:
+      cur = conn.execute(
+        "UPDATE pending_confirmations SET status = ? WHERE action_id = ? AND status = 'pending'",
+        (status, action_id),
+      )
+      if not cur.rowcount:
+        return None
       row = conn.execute(
         "SELECT * FROM pending_confirmations WHERE action_id = ?", (action_id,)
       ).fetchone()

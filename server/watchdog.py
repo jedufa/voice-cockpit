@@ -11,13 +11,14 @@ from typing import Any, Awaitable, Callable
 
 from .config import Settings
 from .state import VoiceStateStore
+from .topic_titles import titled_reply
 from .tts import StreamingTtsEngine, clean_text_for_speech
 
 log = logging.getLogger(__name__)
 
 
 def build_headline(task_name: str, status: str) -> str:
-  short_name = " ".join(str(task_name or "Task").split()[:4])
+  short_name = " ".join(str(task_name or "Task").split())[:80]
   if status == "needs_input":
     return f"{short_name} needs your answer."
   if status == "failed":
@@ -27,7 +28,9 @@ def build_headline(task_name: str, status: str) -> str:
   return f"{short_name} ready. Read it?"
 
 
-def summarize_for_speech(task_name: str, output_text: str, status: str, error: str = "") -> str:
+def summarize_for_speech(
+  task_name: str, output_text: str, status: str, error: str = "", *, include_task_name: bool = True
+) -> str:
   """Deterministic spoken briefing generator (30-60s cap, clean natural sentences)."""
   if status == "needs_input":
     cleaned = clean_text_for_speech(output_text)[-260:]
@@ -46,7 +49,7 @@ def summarize_for_speech(task_name: str, output_text: str, status: str, error: s
   if len(words) > 95:
     cleaned = " ".join(words[:95]).rstrip(" ,;") + ". Full details are saved on the server."
   # Prefix task name cleanly if not already mentioned.
-  if task_name.lower() not in cleaned[:60].lower():
+  if include_task_name and task_name.lower() not in cleaned[:60].lower():
     return f"{task_name} is done. {cleaned}"
   return cleaned
 
@@ -91,8 +94,11 @@ class DeterministicWatchdog:
     task_name = str(job.get("task_name") or "Background task")
     full_text = str(job.get("output_text") or job.get("error") or "")
     error = str(job.get("error") or "")
+    answer_ready = bool(job.get("answer_only")) and status == "complete"
     headline = build_headline(task_name, status)
-    briefing_text = summarize_for_speech(task_name, full_text, status, error=error)
+    briefing_text = summarize_for_speech(task_name, full_text, status, error=error, include_task_name=not answer_ready)
+    if answer_ready:
+      briefing_text = titled_reply(task_name, briefing_text)
     priority = "high" if status in {"failed", "needs_input"} else "normal"
 
     item = self.store.create_inbox_item(

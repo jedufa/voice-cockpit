@@ -18,8 +18,8 @@ Type=simple
 WorkingDirectory=${REPO_ROOT}
 Environment=VOICE_COCKPIT_HOST=${HOST}
 Environment=VOICE_COCKPIT_PORT=${PORT}
-Environment=VOICE_ROUTER_PROVIDER=${VOICE_ROUTER_PROVIDER:-agy_helium}
-Environment=VOICE_ROUTER_MODEL=${VOICE_ROUTER_MODEL:-gemini-helium-low}
+Environment=VOICE_ROUTER_PROVIDER=${VOICE_ROUTER_PROVIDER:-codex}
+Environment=VOICE_ROUTER_MODEL=${VOICE_ROUTER_MODEL:-gpt-6-luna}
 Environment=PATH=${HOME}/bin:${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=${REPO_ROOT}/bin/start_server.sh
 KillMode=process

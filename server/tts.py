@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import tempfile
 import threading
 import wave
 from pathlib import Path
@@ -149,13 +150,19 @@ class StreamingTtsEngine:
   def render_to_wav(self, text: str, out_path: Path) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".wav.tmp")
     pcm_parts = [pcm for _, pcm, _ in self.stream_sentences(text)]
     all_pcm = b"".join(pcm_parts) if pcm_parts else _fallback_tone_pcm16(sample_rate=self._sample_rate)
-    with wave.open(str(tmp_path), "wb") as wf:
-      wf.setnchannels(1)
-      wf.setsampwidth(2)
-      wf.setframerate(self._sample_rate)
-      wf.writeframes(all_pcm)
-    tmp_path.replace(out_path)
+    fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.stem}.", suffix=".wav.tmp")
+    tmp_path = Path(tmp_name)
+    try:
+      with open(fd, "wb") as fh:
+        with wave.open(fh, "wb") as wf:
+          wf.setnchannels(1)
+          wf.setsampwidth(2)
+          wf.setframerate(self._sample_rate)
+          wf.writeframes(all_pcm)
+      tmp_path.replace(out_path)
+    except Exception:
+      tmp_path.unlink(missing_ok=True)
+      raise
     return out_path

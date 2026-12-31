@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,24 +22,44 @@ from .config import Settings
 from .correction_log import CorrectionLog, extract_rule_from_utterance
 from .scripts_lane import ScriptRegistry, discover_active_repo_names
 from .state import VoiceStateStore
-from .workers import find_agy_binary, terminate_process_group
+from .topic_titles import clean_topic_title, titled_reply
+from .stt import is_playback_stop
+from .workers import find_agy_binary, find_codex_binary, find_codex_wrapper, terminate_process_group
 
 log = logging.getLogger(__name__)
+
+UNANSWERED_REPLY = re.compile(
+  r"^(?:sorry[, ]+|i(?:'m| am) sorry[, ]+|as an ai[^,]*,\s+)*(?:but\s+)?"
+  r"(?:i (?:don't|do not) (?:know|have (?:that|this|enough|access to|a script|the information))\b"
+  r"|i(?:'m| am) (?:not sure|unable to (?:answer|help|provide))\b"
+  r"|i (?:can't|cannot) (?:answer|help|provide)\b"
+  r"|i(?:'ll| will| can| need to|'m going to) (?:forward|escalate|delegate|hand off|pass along)\b"
+  r"|the quick assistant is unavailable\b)",
+  re.IGNORECASE,
+)
+INBOX_PLAY_REQUEST = re.compile(
+  r"(?:yes,? )?(?:(?:can|could|would) you )?(?:please )?"
+  r"(?:(?:read(?: me| out)?|play) (?:it|this|that|(?:the |my )?(?:message|briefing)"
+  r"|(?P<inbox>(?:the |my )?inbox(?: message)?))(?: aloud| out loud)?"
+  r"|read (?:aloud|out loud))(?:,? please)?"
+)
 
 
 @dataclass
 class RouterDecision:
-  lane: str  # lane0 | direct | laneA | laneB | laneC | correction | confirm
+  lane: str  # lane0 | direct | laneA | laneB | laneC | correction | confirm | escalate
   actions: list[dict[str, Any]] = field(default_factory=list)
   spoken_reply: str = ""
   cue: str = ""  # rising_chime | inbox_knock | soft_tick | offline_double_beep | ""
   needs_confirmation: dict[str, Any] | None = None
+  topic_title: str = ""
   router_ms: float = 0.0
   provider: str = "lane0"
 
   def to_dict(self) -> dict[str, Any]:
     return {
       "lane": self.lane,
+      "topic_title": self.topic_title,
       "actions": self.actions,
       "spoken_reply": self.spoken_reply,
       "cue": self.cue,
@@ -67,6 +88,45 @@ def _derive_task_name(prompt: str) -> str:
     return "Background task"
   label = " ".join(picked)
   return label[0].upper() + label[1:]
+
+
+def _worker_requested(text: str) -> bool:
+  """Require evidence of a request to do work on the PC before falling back to a worker."""
+  for part in re.split(r"\s+and\s+(?:then\s+)?", text.lower()):
+    part = re.sub(r"^(?:hey cockpit[, ]+|please\s+|(?:can|could|would) you\s+)+", "", part.strip())
+    if re.match(r"^(?:tell|ask|have|get)\s+(?:(?:my|the)\s+)?(?:coding agent|codex|agy|it)\s+to\b", part):
+      return True
+    if re.match(r"^(?:use (?:codex|agy) to|(?:codex|agy)[,:]?)\s+\w+", part):
+      return True
+    if re.match(
+      r"^(?:fix|implement|refactor|build|update|edit|run|investigate|review|change|add|write|create)\b"
+      r".*\b(?:repo(?:sitory)?|codebase|project|app|tests?|build|files?|module|migration|branch|"
+      r"component|dashboard|login screen|bug|deployment|server logs)\b",
+      part,
+    ):
+      return True
+  return False
+
+
+def _standalone_question(text: str) -> bool:
+  low = re.sub(r"^(?:please\s+|(?:can|could|would) you\s+)+", "", text.lower())
+  if re.search(r"\b(?:my|our)\s+(?:repo\w*|project|app|code|files?|inbox|server|logs?|worker)\b", low):
+    return False
+  return bool(re.match(
+    r"^(?:hi\b|hello\b|hey\b|are you there|hear me\b|what is\b|why\b|how (?:do i|does|much|many)\b|"
+    r"translate\b|explain\b|calculate\b|define\b|tell me a (?:short )?(?:joke|story)\b|"
+    r"write (?:a |an |me )?(?:quick |short )?(?:note|poem|message|draft|thank[- ]you)\b)",
+    low,
+  ))
+
+
+def _queue_answer(text: str, *, provider: str, topic_title: str = "") -> RouterDecision:
+  return RouterDecision(
+    lane="laneC",
+    actions=[{"type": "answer_question", "task_name": topic_title or _derive_task_name(text), "prompt": text}],
+    cue="rising_chime",
+    provider=provider,
+  )
 
 
 class AgyHeliumRouterClient:
@@ -283,6 +343,7 @@ class FrontDeskRouter:
     self.store = store
     self.correction_log = correction_log
     self.scripts = scripts
+    self._codex_router_lock = asyncio.Lock()
     if helium_client is not None:
       self.helium_client: AgyHeliumRouterClient | None = helium_client
     elif settings.router_provider == "agy_helium":
@@ -326,6 +387,22 @@ class FrontDeskRouter:
         provider="lane0",
       )
 
+    # Inbox consent can only act on the message named by the reply window.
+    if state.get("mode") == "reply_window" and state.get("announced_item_id"):
+      low = text.lower().strip(".,!? ")
+      yes = low in {"yes", "yes please", "yeah", "yep", "go ahead", "sure"} or bool(
+        INBOX_PLAY_REQUEST.fullmatch(low)
+      )
+      return RouterDecision(
+        lane="laneA",
+        actions=[{"type": "client_cmd", "cmd": "play_item", "item_id": state["announced_item_id"]}]
+        if yes else [{"type": "client_cmd", "cmd": "defer_item"}],
+        spoken_reply="",
+        cue="" if yes else "soft_tick",
+        router_ms=(time.monotonic() - t0) * 1000.0,
+        provider="lane0",
+      )
+
     # 1. Active confirmation reply check (highest priority).
     pending = self.store.get_latest_pending_confirmation()
     if pending is not None:
@@ -340,38 +417,61 @@ class FrontDeskRouter:
       lane0.router_ms = (time.monotonic() - t0) * 1000.0
       return lane0
 
-    # 3. Lane 1: fast Front-Desk AI (persistent warm agy Helium instant by default).
+    # 3. Lane 1: Front-Desk AI using the configured high-effort Codex model by default.
     relevant_rules = self.correction_log.retrieve_relevant_rules(text, state, top_k=8)
     ai_decision: RouterDecision | None = None
     if self.settings.router_provider == "agy_helium" and self.helium_client is not None:
       ai_decision = await self._route_helium(text, state, relevant_rules)
+    elif self.settings.router_provider == "codex":
+      ai_decision = await self._route_codex(text, state, relevant_rules)
     elif self.settings.router_provider == "api" and self.settings.router_api_url:
       ai_decision = await self._route_openai_compat_api(text, state, relevant_rules)
-    elif self.settings.router_provider == "ollama":
-      ai_decision = await self._route_ollama(text, state, relevant_rules)
 
     if ai_decision is None:
       ai_decision = self._route_heuristic(text, state)
+    elif (
+      ai_decision.lane == "escalate"
+      or (
+        not ai_decision.actions
+        and UNANSWERED_REPLY.match(ai_decision.spoken_reply.replace("’", "'"))
+      )
+      or any(
+        str(action.get("type") or "") not in {
+          "client_cmd", "script", "spawn_worker", "record_correction", "add_vocab", "confirm_action"
+        }
+        or (action["type"] == "script" and self.scripts.get(str(action.get("name") or "")) is None)
+        for action in ai_decision.actions
+      )
+    ):
+      ai_decision = (
+        self._route_heuristic(text, state) if _worker_requested(text)
+        else _queue_answer(text, provider=ai_decision.provider, topic_title=ai_decision.topic_title)
+      )
 
     ai_decision.router_ms = (time.monotonic() - t0) * 1000.0
     return ai_decision
 
   def _check_confirmation_reply(self, text: str, pending: dict[str, Any]) -> RouterDecision | None:
-    low = text.lower().strip(".,!? ")
+    low = text.lower().replace("’", "'").strip(".,!? ")
+    # Check negations and cancellations before positives so phrases like
+    # "No, don't do it" or "Please don't proceed" can never confirm an action.
+    if re.search(
+      r"\b(no|nope|not|cancel|stop|abort|don't|dont|do not|never mind|nevermind|scrap|wait|hold on)\b",
+      low,
+    ):
+      return RouterDecision(
+        lane="confirm",
+        actions=[{"type": "confirm_action", "action_id": pending["action_id"], "decision": "cancel"}],
+        spoken_reply="Cancelled.",
+        cue="soft_tick",
+        provider="lane0",
+      )
     if re.search(r"\b(yes|yeah|yep|confirm|go ahead|do it|proceed|okay|ok)\b", low):
       return RouterDecision(
         lane="confirm",
         actions=[{"type": "confirm_action", "action_id": pending["action_id"], "decision": "confirm"}],
         spoken_reply="Confirmed.",
         cue="rising_chime",
-        provider="lane0",
-      )
-    if re.search(r"\b(no|nope|cancel|stop|abort|don't|dont|never mind)\b", low):
-      return RouterDecision(
-        lane="confirm",
-        actions=[{"type": "confirm_action", "action_id": pending["action_id"], "decision": "cancel"}],
-        spoken_reply="Cancelled.",
-        cue="soft_tick",
         provider="lane0",
       )
     return None
@@ -421,28 +521,24 @@ class FrontDeskRouter:
     if " and " in low:
       return None
 
-    # Reply window / inbox announcement shortcuts.
-    if mode == "reply_window":
-      if low in {"yes", "yeah", "yep", "read it", "play it", "go ahead", "sure"}:
-        item_id = state.get("announced_item_id") or self.store.get_context("last_announced_item_id")
-        return RouterDecision(
-          lane="laneA",
-          actions=[{"type": "client_cmd", "cmd": "play_item", "item_id": item_id}],
-          spoken_reply="",
-          cue="",
-          provider="lane0",
-        )
-      if low in {"not now", "later", "no", "nope", "defer"}:
-        return RouterDecision(
-          lane="laneA",
-          actions=[{"type": "client_cmd", "cmd": "defer_item"}],
-          spoken_reply="",
-          cue="soft_tick",
-          provider="lane0",
-        )
+    read_request = INBOX_PLAY_REQUEST.fullmatch(low)
+    if read_request:
+      item = None
+      if not read_request.group("inbox"):
+        item_id = str(state.get("announced_item_id") or state.get("current_item_id") or "")
+        if item_id.isdecimal() and len(item_id) <= 19 and int(item_id) < 2**63:
+          item = self.store.get_inbox_item(int(item_id))
+      if item is None or item["status"] == "archived":
+        item = self.store.next_pending_inbox_item(include_announced=True)
+      return RouterDecision(
+        lane="laneA",
+        actions=[{"type": "client_cmd", "cmd": "play_item", "item_id": item["id"]}] if item else [],
+        spoken_reply="" if item else "There are no messages waiting in your inbox.",
+        provider="lane0",
+      )
 
     # Universal playback/inbox control phrases.
-    if low in {"stop", "pause", "quiet", "shut up", "be quiet"}:
+    if is_playback_stop(low) or low in {"quiet", "shut up", "be quiet"}:
       return RouterDecision(
         lane="laneA",
         actions=[{"type": "client_cmd", "cmd": "stop"}],
@@ -623,18 +719,21 @@ class FrontDeskRouter:
       "You are the ultra-fast Front-Desk Router for an eyes-free voice terminal. "
       "CRITICAL: Do NOT call any tools, do NOT inspect files, and do NOT write code. "
       "Respond immediately in 1 turn with ONLY valid JSON matching:\n"
-      '{"lane":"direct|laneA|laneB|laneC|correction","actions":[...],"spoken_reply":"short <=25 words","cue":"rising_chime|"}\n'
+      '{"lane":"direct|laneA|laneB|laneC|correction|escalate","actions":[...],"spoken_reply":"short <=25 words","cue":"rising_chime|"}\n'
       "Rules:\n"
-      '- Use "lane":"direct" with "actions":[] and a concise natural "spoken_reply" for greetings ("is anyone there?"), quick questions, or clarifications — NEVER spawn a heavy Lane C worker for a greeting or simple chat.\n'
+      '- Determine a concise descriptive topic_title (2-6 words, maximum 80 characters) in the user language for each submitted topic. Include it as a top-level JSON field. For each spawn_worker action set task_name to that topic title.\n'
+      '- For a direct answer to multiple topics, return topics:[{"title":"...","response":"..."},...] in request order, with an answer for each topic. For a single topic use spoken_reply as usual. Do not repeat titles inside response text; the server announces them.\n'
+      '- Answer greetings, explanations, calculations, translations, summaries of supplied text, and other self-contained requests yourself. Use "lane":"direct", "actions":[], and put the actual answer in "spoken_reply".\n'
       '- Lane A phone control: {"type":"client_cmd","cmd":"stop|resume|next|repeat|seek|archive|play_item|defer_item|read_full|extend_session","delta_sec":-30,"item_id":null}\n'
       '- Lane B deterministic script: {"type":"script","name":"<script_name>","args":{}}\n'
       '- For send_email use args {"to":"myself","subject":"...","text":"...","use_last_inbox":false}. Use "myself" for the configured default recipient or an explicit address supplied by the user. Set use_last_inbox=true if user says "send me that / the last report".\n'
       '- For recent_commits use args {"repo":"<name>","limit":5}.\n'
-      '- Lane C heavy terminal worker (ONLY for genuine multi-step coding, file editing, builds, or repo tasks): {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","resume_last":false}\n'
+      '- Use lane "escalate", empty actions and an empty reply when you cannot give a reliable answer or find a matching action. The server will send the original request to the deeper engine. Ask a clarifying question only for information the user needs to supply.\n'
+      '- Lane C is for explicitly delegated PC work. Action: {"type":"spawn_worker","task_name":"short name","prompt":"clear structured task","repo":"","backend":"agy|codex","resume_last":false}. Leave "spoken_reply" empty for a worker handoff. Use Codex by default; set "backend":"agy" only when the user asks for agy.\n'
       '- Correction: {"type":"record_correction","rule":"concise rule"}\n'
       "You may emit multiple actions for compound commands (e.g. archive + spawn_worker).\n"
       f"Active repos: {json.dumps(active_repo_names)}\n"
-      f"Available scripts: {json.dumps(self.scripts.catalog())}\n"
+      f"Available scripts: {', '.join(s['name'] for s in self.scripts.catalog())}\n"
       f"Correction rules: {json.dumps(relevant_rules)}"
     )
     user = json.dumps(
@@ -662,38 +761,68 @@ class FrontDeskRouter:
       return None
     return self._parse_ai_json(raw, provider=f"agy_helium:{self.settings.router_model}")
 
-  async def _route_ollama(
+  async def _route_codex(
     self,
     transcript: str,
     state: dict[str, Any],
     relevant_rules: list[str],
   ) -> RouterDecision | None:
-    payload = {
-      "model": self.settings.router_model,
-      "stream": False,
-      "think": False,
-      "format": "json",
-      "messages": self._build_router_prompt(transcript, state, relevant_rules),
-      # Run on CPU to leave GPU memory available for other workloads.
-      "options": {
-        "num_gpu": 0,
-        "num_ctx": 2048,
-        "num_predict": 220,
-        "temperature": 0.1,
-      },
-    }
-    url = f"{self.settings.router_ollama_url}/api/chat"
+    binary = find_codex_binary()
+    wrapper = find_codex_wrapper(self.settings.codex_worker_wrapper)
+    if not binary or not wrapper:
+      log.warning("Codex router is unavailable; using deterministic routing")
+      return None
+    messages = self._build_router_prompt(transcript, state, relevant_rules)
+    prompt = (
+      f"{messages[0]['content']}\n\nInput JSON:\n{messages[1]['content']}\n\n"
+      "Return ONLY raw JSON (no markdown fences)."
+    )
+    timeout_s = max(10.0, float(self.settings.router_timeout_s))
+    cmd = [
+      sys.executable,
+      wrapper,
+      "--output-format",
+      "json",
+      "--cwd",
+      str(self.settings.state_dir),
+      "--timeout",
+      str(timeout_s),
+      "--codex-bin",
+      binary,
+      "--model",
+      self.settings.router_model,
+      "--reasoning-effort",
+      self.settings.codex_reasoning_effort,
+      "--sandbox",
+      "read-only",
+      "--ephemeral",
+      "--prompt",
+      "-",
+    ]
     try:
-      async with httpx.AsyncClient(timeout=self.settings.router_timeout_s) as client:
-        resp = await client.post(url, json=payload)
-      if resp.status_code != 200:
-        log.warning("Ollama router HTTP %d; falling back to heuristic", resp.status_code)
+      async with self._codex_router_lock:
+        completed = await asyncio.to_thread(
+          subprocess.run,
+          cmd,
+          input=prompt,
+          capture_output=True,
+          text=True,
+          timeout=timeout_s + 8.0,
+          cwd=str(self.settings.state_dir),
+          check=False,
+        )
+      payload = json.loads(completed.stdout)
+      if completed.returncode != 0 or str(payload.get("status") or "").upper() != "SUCCESS":
+        log.warning(
+          "Codex instant router failed (status=%s, error=%s)",
+          payload.get("status", completed.returncode),
+          str(payload.get("error") or "")[:240],
+        )
         return None
-      data = resp.json()
-      content = str((data.get("message") or {}).get("content") or "").strip()
-      return self._parse_ai_json(content, provider=f"ollama:{self.settings.router_model}")
+      raw = str(payload.get("response") or "").strip()
+      return self._parse_ai_json(raw, provider=f"codex:{self.settings.router_model}") if raw else None
     except Exception as exc:
-      log.debug("Ollama router unavailable/timed out (%s); falling back to heuristic", exc)
+      log.warning("Codex instant router unavailable (%s); using deterministic routing", exc)
       return None
 
   async def _route_openai_compat_api(
@@ -739,13 +868,30 @@ class FrontDeskRouter:
     if not isinstance(obj, dict):
       return None
     lane = str(obj.get("lane") or "").strip()
+    topic_title = clean_topic_title(obj.get("topic_title"))
+    if lane == "escalate" or obj.get("escalate") is True:
+      return RouterDecision(lane="escalate", provider=provider, topic_title=topic_title)
     spoken_reply = str(obj.get("spoken_reply") or "").strip()
+    topics = obj.get("topics")
+    if lane == "direct" and isinstance(topics, list):
+      labelled = [
+        titled_reply(clean_topic_title(t.get("title")), t["response"].strip())
+        for t in topics
+        if isinstance(t, dict) and clean_topic_title(t.get("title"))
+        and isinstance(t.get("response"), str) and t["response"].strip()
+      ]
+      if labelled:
+        spoken_reply = " ".join(labelled)
+        topic_title = ""  # Each answer already carries its own title.
     raw_actions = obj.get("actions")
     clean_actions = (
       [a for a in raw_actions if isinstance(a, dict) and a.get("type")]
       if isinstance(raw_actions, list)
       else []
     )
+    for action in clean_actions:
+      if action.get("type") == "spawn_worker":
+        action["task_name"] = clean_topic_title(action.get("task_name")) or topic_title or "Background task"
     if lane == "direct" and spoken_reply:
       return RouterDecision(
         lane="direct",
@@ -753,6 +899,7 @@ class FrontDeskRouter:
         spoken_reply=spoken_reply,
         cue=str(obj.get("cue") or "").strip(),
         provider=provider,
+        topic_title=topic_title,
       )
     if not clean_actions:
       if spoken_reply:
@@ -762,6 +909,7 @@ class FrontDeskRouter:
           spoken_reply=spoken_reply,
           cue=str(obj.get("cue") or "").strip(),
           provider=provider,
+          topic_title=topic_title,
         )
       return None
     if lane not in {"lane0", "direct", "laneA", "laneB", "laneC", "correction", "confirm"}:
@@ -772,6 +920,7 @@ class FrontDeskRouter:
       spoken_reply=spoken_reply,
       cue=str(obj.get("cue") or "").strip(),
       provider=provider,
+      topic_title=topic_title,
     )
 
   def _route_heuristic(self, text: str, state: dict[str, Any]) -> RouterDecision:
@@ -781,6 +930,12 @@ class FrontDeskRouter:
     spoken_reply = ""
     cue = ""
     lane = "laneB"
+
+    if low.strip(".,!? ") in {"hello", "hi", "hey", "are you there", "can you hear me"}:
+      return RouterDecision(lane="direct", spoken_reply="I’m listening.", provider="heuristic")
+    worker_requested = _worker_requested(text)
+    if not worker_requested and _standalone_question(text):
+      return _queue_answer(text, provider="heuristic")
 
     # Support compound commands like "Archive this and tell my coding agent to fix login bug"
     parts = [p.strip() for p in re.split(r"\s+and\s+(?:then\s+)?", text, maxsplit=1, flags=re.IGNORECASE) if p.strip()]
@@ -793,13 +948,14 @@ class FrontDeskRouter:
         actions.append({"type": "client_cmd", "cmd": cmd, "item_id": item_id})
       if any(w in p1_low for w in ("check my logs", "server status", "status")):
         actions.append({"type": "script", "name": "server_status", "args": {}})
-      elif any(w in p1_low for w in ("agent", "coding", "fix", "build", "implement", "refactor", "write")):
+      elif _worker_requested(parts[1]):
         actions.append(
           {
             "type": "spawn_worker",
             "task_name": _derive_task_name(parts[1]),
             "prompt": parts[1],
             "repo": "",
+            "backend": "codex" if re.search(r"\bcodex\b", p1_low) else "",
             "resume_last": "also" in p1_low,
           }
         )
@@ -849,6 +1005,21 @@ class FrontDeskRouter:
         actions=[{"type": "script", "name": "external_action_demo", "args": {"target": text}}],
         spoken_reply="",
         cue="",
+        provider="heuristic",
+      )
+
+    if worker_requested:
+      return RouterDecision(
+        lane="laneC",
+        actions=[{
+          "type": "spawn_worker",
+          "task_name": _derive_task_name(text),
+          "prompt": text,
+          "repo": "",
+          "backend": "codex" if re.search(r"\bcodex\b", low) else "",
+          "resume_last": any(phrase in low for phrase in ("tell it to", "also add", "follow up", "same task")),
+        }],
+        cue="rising_chime",
         provider="heuristic",
       )
 
@@ -919,27 +1090,11 @@ class FrontDeskRouter:
         actions=[{"type": "script", "name": "inbox_summary", "args": {}}],
         provider="heuristic",
       )
-    if "time" in low and len(low.split()) <= 6:
+    if re.fullmatch(r"(?:please )?(?:tell me the time|check the time|time now|what time is it now)[.?!]?", low):
       return RouterDecision(
         lane="laneB",
         actions=[{"type": "script", "name": "time_check", "args": {}}],
         provider="heuristic",
       )
 
-    # Implicit follow-up or heavy coding task -> Lane C worker.
-    resume_last = any(phrase in low for phrase in ("tell it to", "also add", "follow up", "same task"))
-    return RouterDecision(
-      lane="laneC",
-      actions=[
-        {
-          "type": "spawn_worker",
-          "task_name": _derive_task_name(text),
-          "prompt": text,
-          "repo": "",
-          "resume_last": resume_last,
-        }
-      ],
-      spoken_reply="",
-      cue="rising_chime",
-      provider="heuristic",
-    )
+    return _queue_answer(text, provider="heuristic")

@@ -18,11 +18,7 @@ const String kBuildId = String.fromEnvironment(
 );
 
 class CockpitHomeScreen extends StatefulWidget {
-  const CockpitHomeScreen({
-    super.key,
-    required this.bridge,
-    this.apiClient,
-  });
+  const CockpitHomeScreen({super.key, required this.bridge, this.apiClient});
 
   final CockpitBridge bridge;
   final CockpitApiClient? apiClient;
@@ -37,6 +33,14 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   late CockpitApiClient _api;
   StreamSubscription<Map<String, Object?>>? _sub;
   Timer? _manifestTimer;
+  Timer? _workerTimer;
+  bool _refreshingWorkers = false;
+  int _workerVersion = 0;
+  final Set<String> _cancellingWorkers = {};
+  bool _workerStatusUnavailable = false;
+  final Map<String, WorkerJob> _activeWorkers = {};
+  String get _activeWorkerName =>
+      _activeWorkers.values.map((job) => job.name).join(', ');
 
   final _urlCtrl = TextEditingController(text: kDefaultServerUrl);
   final _cmdCtrl = TextEditingController();
@@ -54,21 +58,28 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   bool _sessionActive = false;
   bool _wsConnected = false;
   bool _headsetConnected = false;
+  bool _playbackMicListening = false;
+  String? _microphoneInput;
   bool _handsFreeLoop = true;
   bool _autoSendOnSilence = true;
   int _silenceAutoSendSec = 10;
   bool _allowSpeakerKnocks = true;
   String _mode = 'idle';
+  String? _playingItemId;
   int _outboxCount = 0;
   int? _lastRttMs;
   String _partial = '';
   String _lastReply = '';
   String _statusNotice = '';
-  String _activeWorkerName = '';
   String _spikeReport = '';
   final List<String> _eventLog = [];
 
   CockpitHealth? _health;
+  DeeperAiConfig? _deeperAiConfig;
+  String _deeperModelId = 'codex:gpt-6.1-sol:high';
+  String _deeperReasoningEffort = 'high';
+  bool _refreshingDeeperAi = false;
+  bool _savingDeeperAi = false;
   List<InboxItem> _inbox = const [];
   List<FlightRecord> _flights = const [];
   ApkManifestInfo? _manifest;
@@ -84,6 +95,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
       const Duration(seconds: 60),
       (_) => unawaited(_refreshManifestOnly()),
     );
+    _workerTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => unawaited(_refreshWorkers()),
+    );
     unawaited(_initPrefsAndRefresh());
   }
 
@@ -91,6 +106,28 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_refreshManifestOnly());
+      unawaited(_refreshWorkers());
+    }
+  }
+
+  Future<void> _refreshWorkers() async {
+    if (_refreshingWorkers) return;
+    _refreshingWorkers = true;
+    final version = _workerVersion;
+    try {
+      final workers = await _api.fetchActiveWorkers();
+      if (!mounted) return;
+      if (version != _workerVersion) return;
+      setState(() {
+        _activeWorkers
+          ..clear()
+          ..addEntries(workers.map((job) => MapEntry(job.id, job)));
+        _workerStatusUnavailable = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _workerStatusUnavailable = true);
+    } finally {
+      _refreshingWorkers = false;
     }
   }
 
@@ -130,8 +167,20 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
     _developerMode = prefs.getBool('developer_mode') ?? false;
     _handsFreeLoop = prefs.getBool('hands_free_loop') ?? true;
     _autoSendOnSilence = prefs.getBool('auto_send_on_silence') ?? true;
-    _silenceAutoSendSec = (prefs.getInt('silence_auto_send_sec') ?? 10).clamp(2, 20);
+    _silenceAutoSendSec = (prefs.getInt('silence_auto_send_sec') ?? 10).clamp(
+      2,
+      20,
+    );
     _allowSpeakerKnocks = prefs.getBool('allow_speaker_knocks') ?? true;
+    final phrases = ReflexPhrases(
+      wake: _phraseCtrls['wake']!.text.trim(),
+      stop: _phraseCtrls['stop']!.text.trim(),
+      next: _phraseCtrls['next']!.text.trim(),
+      sendIt: _phraseCtrls['sendIt']!.text.trim(),
+      cancel: _phraseCtrls['cancel']!.text.trim(),
+    );
+    await widget.bridge.setServerUrl(savedUrl);
+    await widget.bridge.setPhrases(phrases);
     await _pushCaptureOptions();
     await _refreshAll();
   }
@@ -145,7 +194,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         _sessionActive = evt['sessionActive'] == true;
         _wsConnected = evt['wsConnected'] == true;
         _headsetConnected = evt['headsetConnected'] == true;
+        _playbackMicListening = evt['playbackMicListening'] == true;
+        _microphoneInput = evt['microphoneInput'] as String?;
         _mode = (evt['mode'] ?? 'idle').toString();
+        _playingItemId = evt['currentItemId'] as String?;
         _outboxCount = (evt['outboxCount'] as num?)?.toInt() ?? 0;
         _lastRttMs = (evt['lastRttMs'] as num?)?.toInt();
         final p = (evt['partial'] ?? '').toString();
@@ -154,10 +206,15 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         if (r.isNotEmpty) _lastReply = r;
         if (evt['reason'] == 'ws_connected') shouldRefresh = true;
       } else if (type == 'hello' || type == 'inbox_sync') {
-        if (type == 'inbox_sync') _activeWorkerName = '';
         shouldRefresh = true;
       } else if (type == 'worker_started') {
-        _activeWorkerName = (evt['taskName'] ?? 'Background task').toString();
+        _workerVersion++;
+        final id = (evt['jobId'] ?? '').toString();
+        _activeWorkers[id] = WorkerJob(
+          id: id,
+          name: (evt['taskName'] ?? 'Background task').toString(),
+          startedAt: DateTime.now(),
+        );
         _statusNotice = 'Working: $_activeWorkerName';
       } else if (type == 'partial') {
         _partial = (evt['text'] ?? '').toString();
@@ -167,11 +224,21 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         _statusNotice = (evt['message'] ?? '').toString();
       } else if (type == 'turn_result') {
         _lastReply = (evt['reply'] ?? '').toString();
-        _statusNotice = 'Lane ${evt['lane']} • ${(evt['totalMs'] as num?)?.round() ?? 0} ms';
+        _statusNotice =
+            'Lane ${evt['lane']} • ${(evt['totalMs'] as num?)?.round() ?? 0} ms';
         shouldRefresh = true;
       } else if (type == 'inbox_knock') {
-        _activeWorkerName = '';
         _statusNotice = 'Inbox knock: ${evt['headline']}';
+        shouldRefresh = true;
+      } else if (type == 'confirm_prompt') {
+        _statusNotice = (evt['promptText'] ?? 'Confirmation required').toString();
+      } else if (type == 'confirm_result') {
+        _statusNotice = (evt['summary'] ?? evt['status'] ?? '').toString();
+        shouldRefresh = true;
+      } else if (type == 'alert') {
+        final task = (evt['taskName'] ?? '').toString();
+        final msg = (evt['message'] ?? '').toString();
+        _statusNotice = task.isNotEmpty ? '$task: $msg' : msg;
         shouldRefresh = true;
       } else if (type == 'watchdog_timeout') {
         _statusNotice = '1s watchdog triggered: ${evt['reason']}';
@@ -188,11 +255,16 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   Future<void> _refreshAll() async {
     if (!mounted) return;
     setState(() => _loading = true);
+    unawaited(_refreshWorkers());
     final health = await _api.checkHealth();
+    DeeperAiConfig? deeperAiConfig = _deeperAiConfig;
     List<InboxItem> inbox = _inbox;
     List<FlightRecord> flights = _flights;
     ApkManifestInfo? manifest = _manifest;
     if (health.ok) {
+      try {
+        deeperAiConfig = await _api.fetchDeeperAiConfig();
+      } catch (_) {}
       try {
         inbox = await _api.fetchInbox();
         await widget.bridge.syncInboxQueue(inbox);
@@ -210,6 +282,11 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
     if (!mounted) return;
     setState(() {
       _health = health;
+      _deeperAiConfig = deeperAiConfig;
+      if (deeperAiConfig != null) {
+        _deeperModelId = deeperAiConfig.modelId;
+        _deeperReasoningEffort = deeperAiConfig.reasoningEffort;
+      }
       _inbox = inbox;
       _flights = flights;
       _manifest = manifest;
@@ -218,6 +295,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   }
 
   Future<void> _refreshFlightsAndInbox() async {
+    unawaited(_refreshWorkers());
     try {
       final inbox = await _api.fetchInbox();
       final flights = await _api.fetchFlightRecorder();
@@ -256,6 +334,57 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
     }
   }
 
+  Future<void> _saveDeeperAiSettings({
+    required String modelId,
+    required String reasoningEffort,
+  }) async {
+    setState(() => _savingDeeperAi = true);
+    try {
+      final saved = await _api.saveDeeperAiConfig(
+        modelId: modelId,
+        reasoningEffort: reasoningEffort,
+      );
+      if (!mounted) return;
+      setState(() {
+        _deeperAiConfig = saved;
+        _deeperModelId = saved.modelId;
+        _deeperReasoningEffort = saved.reasoningEffort;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Saved deeper AI configuration')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not save deeper AI configuration: $error'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingDeeperAi = false);
+    }
+  }
+
+  Future<void> _refreshDeeperAiChoices() async {
+    setState(() => _refreshingDeeperAi = true);
+    try {
+      final refreshed = await _api.refreshDeeperAiConfig();
+      if (!mounted) return;
+      setState(() {
+        _deeperAiConfig = refreshed;
+        _deeperModelId = refreshed.modelId;
+        _deeperReasoningEffort = refreshed.reasoningEffort;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not refresh model choices: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _refreshingDeeperAi = false);
+    }
+  }
+
   bool get _hasNewerApk {
     final m = _manifest;
     if (m == null || !m.available || m.buildId.isEmpty) return false;
@@ -266,6 +395,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _manifestTimer?.cancel();
+    _workerTimer?.cancel();
     _sub?.cancel();
     _urlCtrl.dispose();
     _cmdCtrl.dispose();
@@ -309,7 +439,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         label: 'Inbox',
       ),
       if (_developerMode)
-        const NavigationDestination(icon: Icon(Icons.speed), label: 'Diagnostics'),
+        const NavigationDestination(
+          icon: Icon(Icons.speed),
+          label: 'Diagnostics',
+        ),
       NavigationDestination(
         icon: Badge(
           isLabelVisible: _hasNewerApk,
@@ -356,7 +489,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         shape: BoxShape.circle,
                         boxShadow: [
                           BoxShadow(
-                            color: const Color(0xFF34D399).withValues(alpha: 0.75),
+                            color: const Color(
+                              0xFF34D399,
+                            ).withValues(alpha: 0.75),
                             blurRadius: 6,
                             spreadRadius: 1,
                           ),
@@ -377,7 +512,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
           Tooltip(
             message: _wsConnected
                 ? 'WebSocket live'
-                : (_health?.ok == true ? 'Server reachable (WS idle)' : 'Offline'),
+                : (_health?.ok == true
+                      ? 'Server reachable (WS idle)'
+                      : 'Offline'),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6),
               child: Center(
@@ -388,7 +525,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   decoration: BoxDecoration(
                     color: _wsConnected
                         ? const Color(0xFF34D399)
-                        : (_health?.ok == true ? Colors.amberAccent : Colors.redAccent),
+                        : (_health?.ok == true
+                              ? Colors.amberAccent
+                              : Colors.redAccent),
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -412,7 +551,14 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             ),
         ],
       ),
-      body: SafeArea(child: body),
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (_activeWorkers.isNotEmpty) _buildWorkerStatus(),
+            Expanded(child: body),
+          ],
+        ),
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab.clamp(0, destinations.length - 1),
         onDestinationSelected: (idx) {
@@ -427,7 +573,15 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
   }
 
   String _simpleStatusLabel() {
-    if (_activeWorkerName.isNotEmpty) {
+    if (_mode == 'playing') {
+      return _playbackMicListening
+          ? 'Speaking… say “stop” or “pause”'
+          : 'Speaking…';
+    }
+    if (_activeWorkerName.isNotEmpty &&
+        _mode != 'capturing' &&
+        _mode != 'playing' &&
+        _mode != 'reply_window') {
       return 'Working on $_activeWorkerName…';
     }
     if (!_sessionActive) {
@@ -435,38 +589,200 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
     }
     return switch (_mode) {
       'capturing' => 'Listening… speak freely',
-      'playing' => 'Speaking…',
       'reply_window' => 'Listening for your reply…',
       'shutdown_prompt' => 'Say "keep listening" to stay active',
       _ => 'Active — tap to speak',
     };
   }
 
+  Future<void> _showWorkerActions() async {
+    final jobs = _activeWorkers.values.toList();
+    final job = await showModalBottomSheet<WorkerJob>(
+      context: context,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (ctx) => SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Remote work', style: Theme.of(ctx).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            for (final job in jobs)
+              ListTile(
+                key: Key('cancel-worker-${job.id}'),
+                leading: const Icon(Icons.cancel_outlined),
+                title: Text(job.name),
+                subtitle: Text(
+                  _cancellingWorkers.contains(job.id)
+                      ? 'Requesting cancellation…'
+                      : 'Cancel request',
+                ),
+                enabled: !_cancellingWorkers.contains(job.id),
+                onTap: () => Navigator.pop(ctx, job),
+              ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Keep working'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted ||
+        job == null ||
+        !_activeWorkers.containsKey(job.id) ||
+        _cancellingWorkers.contains(job.id)) {
+      return;
+    }
+    setState(() => _cancellingWorkers.add(job.id));
+    try {
+      await _api.cancelWorker(job.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Cancellation requested for ${job.name}')),
+      );
+      // The server remains authoritative until the worker has actually stopped.
+      await _refreshWorkers();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not cancel ${job.name}. Please try again.'),
+        ),
+      );
+      await _refreshWorkers();
+    } finally {
+      if (mounted) setState(() => _cancellingWorkers.remove(job.id));
+    }
+  }
+
+  Widget _buildWorkerStatus() {
+    const color = Color(0xFFC084FC);
+    return Semantics(
+      liveRegion: true,
+      onLongPress: _showWorkerActions,
+      hint: 'Long-press to cancel a request',
+      child: Card(
+        key: const Key('background-work-status'),
+        color: const Color(0xFF281C3B),
+        margin: const EdgeInsets.all(12),
+        child: InkWell(
+          onLongPress: _showWorkerActions,
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (!_workerStatusUnavailable)
+                  const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: color,
+                    ),
+                  )
+                else
+                  const Icon(Icons.cloud_off, color: color, size: 20),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 150),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _workerStatusUnavailable
+                                ? 'PC work status unavailable — reconnecting…'
+                                : 'PC agent working (${_activeWorkers.length})',
+                            style: const TextStyle(
+                              color: color,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          for (final job in _activeWorkers.values) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              '${job.name} • ${_elapsedWorkTime(job.startedAt)} elapsed',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (job.progress.isNotEmpty)
+                              Text(
+                                'Last update: ${job.progress}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(color: Colors.white70),
+                              ),
+                          ],
+                          const SizedBox(height: 4),
+                          Text(
+                            _workerStatusUnavailable
+                                ? 'Last known tasks shown; current activity is unconfirmed.'
+                                : 'You can keep talking. I’ll notify you when the result is ready. Long-press to cancel a request.',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.white70,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _elapsedWorkTime(DateTime startedAt) {
+    final seconds = DateTime.now()
+        .difference(startedAt)
+        .inSeconds
+        .clamp(0, 999999);
+    return seconds < 60 ? '${seconds}s' : '${seconds ~/ 60}m ${seconds % 60}s';
+  }
+
   Widget _buildSimpleVoiceTab() {
     final isActive = _sessionActive;
     final isCapturing = _mode == 'capturing' || _mode == 'reply_window';
     final isPlaying = _mode == 'playing';
+    final isWorking = _activeWorkers.isNotEmpty;
 
-    final Color ringColor = !isActive
+    final Color ringColor = isWorking
+        ? const Color(0xFFC084FC)
+        : !isActive
         ? const Color(0xFF38BDF8)
         : isPlaying
-            ? const Color(0xFFFBBF24)
-            : isCapturing
-                ? const Color(0xFF34D399)
-                : const Color(0xFF38BDF8);
-    final Color fillColor = !isActive
+        ? const Color(0xFFFBBF24)
+        : isCapturing
+        ? const Color(0xFF34D399)
+        : const Color(0xFF38BDF8);
+    final Color fillColor = isWorking
+        ? const Color(0xFF281C3B)
+        : !isActive
         ? const Color(0xFF13202E)
         : isPlaying
-            ? const Color(0xFF2D2512)
-            : isCapturing
-                ? const Color(0xFF0E2F24)
-                : const Color(0xFF102A3D);
+        ? const Color(0xFF2D2512)
+        : isCapturing
+        ? const Color(0xFF0E2F24)
+        : const Color(0xFF102A3D);
 
     final IconData centerIcon = !isActive
         ? Icons.mic_none_rounded
         : isPlaying
-            ? Icons.graphic_eq_rounded
-            : Icons.mic_rounded;
+        ? Icons.graphic_eq_rounded
+        : Icons.mic_rounded;
 
     return Center(
       child: SingleChildScrollView(
@@ -487,12 +803,16 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               _health == null
                   ? 'Connecting…'
                   : _health!.ok
-                      ? (_wsConnected ? 'Connected' : 'Server ready')
-                      : 'Server offline',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: Colors.white54,
-              ),
+                  ? (_wsConnected ? 'Connected' : 'Server ready')
+                  : 'Server offline',
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: Colors.white54),
             ),
+            if (_microphoneInput case final input?) ...[
+              const SizedBox(height: 6),
+              Text(input, key: const Key('active-microphone')),
+            ],
             const SizedBox(height: 36),
             AnimatedContainer(
               duration: const Duration(milliseconds: 240),
@@ -525,7 +845,19 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                     if (_sessionActive) {
                       await widget.bridge.stopSession();
                     } else {
-                      await widget.bridge.requestPermissions();
+                      final hasMic = await widget.bridge.requestPermissions();
+                      if (!hasMic) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                'Microphone permission is required for voice capture.',
+                              ),
+                            ),
+                          );
+                        }
+                        return;
+                      }
                       await widget.bridge.startSession(_api.baseUrl);
                     }
                   },
@@ -539,7 +871,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         style: TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.w700,
-                          color: isActive ? Colors.white : const Color(0xFFE5EEF6),
+                          color: isActive
+                              ? Colors.white
+                              : const Color(0xFFE5EEF6),
                         ),
                       ),
                       if (isActive) ...[
@@ -601,14 +935,20 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                       if (_partial.isNotEmpty)
                         Text(
                           _partial,
-                          style: const TextStyle(color: Colors.white70, fontSize: 13),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 13,
+                          ),
                         ),
                       if (_partial.isNotEmpty && _lastReply.isNotEmpty)
                         const SizedBox(height: 8),
                       if (_lastReply.isNotEmpty)
                         Text(
                           _lastReply,
-                          style: const TextStyle(color: Colors.white, fontSize: 14),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                          ),
                         ),
                     ],
                   ),
@@ -620,10 +960,13 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               Card(
                 child: ListTile(
                   dense: true,
-                  leading: const Icon(Icons.mark_email_unread_outlined, color: Color(0xFF38BDF8)),
+                  leading: const Icon(
+                    Icons.mark_email_unread_outlined,
+                    color: Color(0xFF38BDF8),
+                  ),
                   title: const Text('Waiting in Inbox'),
                   subtitle: Text(
-                    _inbox.last.headline,
+                    _inbox.first.headline,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -639,7 +982,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         )
                       : FilledButton.tonalIcon(
                           onPressed: () {
-                            final item = _inbox.last;
+                            final item = _inbox.first;
                             widget.bridge.playInboxAudio(
                               item.id.toString(),
                               item.audioUrl,
@@ -663,7 +1006,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
       dense: true,
       contentPadding: EdgeInsets.zero,
       title: const Text('Hands-free auto-listen'),
-      subtitle: const Text('Starts listening when armed and after each reply — no Capture tap needed'),
+      subtitle: const Text(
+        'Starts listening when armed and after each reply — no Capture tap needed',
+      ),
       value: _handsFreeLoop,
       onChanged: (val) async {
         setState(() => _handsFreeLoop = val);
@@ -676,7 +1021,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
       dense: true,
       contentPadding: EdgeInsets.zero,
       title: Text('Auto-send on silence (${_silenceAutoSendSec}s)'),
-      subtitle: const Text('Sends automatically after a pause; turn off for Think mode with "send it"'),
+      subtitle: const Text(
+        'Sends automatically after a pause; turn off for Think mode with "send it"',
+      ),
       value: _autoSendOnSilence,
       onChanged: (val) async {
         setState(() => _autoSendOnSilence = val);
@@ -731,11 +1078,24 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    _pill('Mode: $_mode', _sessionActive ? Colors.lightBlueAccent : Colors.grey),
-                    _pill(_wsConnected ? 'WS Live' : 'WS Offline', _wsConnected ? Colors.greenAccent : Colors.orangeAccent),
-                    _pill(_headsetConnected ? 'Headset On' : 'No Headset', _headsetConnected ? Colors.tealAccent : Colors.grey),
-                    if (_lastRttMs != null) _pill('RTT ${_lastRttMs}ms', Colors.cyanAccent),
-                    if (_outboxCount > 0) _pill('Outbox: $_outboxCount', Colors.amberAccent),
+                    _pill(
+                      'Mode: $_mode',
+                      _sessionActive ? Colors.lightBlueAccent : Colors.grey,
+                    ),
+                    _pill(
+                      _wsConnected ? 'WS Live' : 'WS Offline',
+                      _wsConnected ? Colors.greenAccent : Colors.orangeAccent,
+                    ),
+                    _pill(
+                      _headsetConnected ? 'Headset On' : 'No Headset',
+                      _headsetConnected ? Colors.tealAccent : Colors.grey,
+                    ),
+                    if (_microphoneInput case final input?)
+                      _pill(input, Colors.tealAccent),
+                    if (_lastRttMs != null)
+                      _pill('RTT ${_lastRttMs}ms', Colors.cyanAccent),
+                    if (_outboxCount > 0)
+                      _pill('Outbox: $_outboxCount', Colors.amberAccent),
                   ],
                 ),
                 const SizedBox(height: 14),
@@ -743,8 +1103,8 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   h == null
                       ? 'Checking server...'
                       : h.ok
-                          ? 'Server ready • STT: ${h.sttEngine} • TTS: ${h.ttsEngine} • Router: ${h.routerProvider}'
-                          : 'Server unreachable: ${h.error}',
+                      ? 'Server ready • STT: ${h.sttEngine} • TTS: ${h.ttsEngine} • Router: ${h.routerProvider}'
+                      : 'Server unreachable: ${h.error}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 const SizedBox(height: 16),
@@ -756,12 +1116,32 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                       if (_sessionActive) {
                         await widget.bridge.stopSession();
                       } else {
-                        await widget.bridge.requestPermissions();
+                        final hasMic = await widget.bridge.requestPermissions();
+                        if (!hasMic) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text(
+                                  'Microphone permission is required for voice capture.',
+                                ),
+                              ),
+                            );
+                          }
+                          return;
+                        }
                         await widget.bridge.startSession(_api.baseUrl);
                       }
                     },
-                    icon: Icon(_sessionActive ? Icons.power_settings_new : Icons.headset_mic),
-                    label: Text(_sessionActive ? 'Stop 30-Min Session' : 'Arm Voice Session'),
+                    icon: Icon(
+                      _sessionActive
+                          ? Icons.power_settings_new
+                          : Icons.headset_mic,
+                    ),
+                    label: Text(
+                      _sessionActive
+                          ? 'Stop 30-Min Session'
+                          : 'Arm Voice Session',
+                    ),
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -772,8 +1152,12 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         onPressed: () => _mode == 'capturing'
                             ? widget.bridge.stopCapture(send: true)
                             : widget.bridge.startCapture(),
-                        icon: Icon(_mode == 'capturing' ? Icons.send : Icons.mic),
-                        label: Text(_mode == 'capturing' ? 'Send It' : 'Capture'),
+                        icon: Icon(
+                          _mode == 'capturing' ? Icons.send : Icons.mic,
+                        ),
+                        label: Text(
+                          _mode == 'capturing' ? 'Send It' : 'Capture',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -803,32 +1187,42 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
           Card(
             child: ListTile(
               dense: true,
-              leading: Icon(_activeWorkerName.isNotEmpty ? Icons.hourglass_top : Icons.mark_email_unread_outlined),
+              leading: Icon(
+                _activeWorkerName.isNotEmpty
+                    ? Icons.hourglass_top
+                    : Icons.mark_email_unread_outlined,
+              ),
               title: Text(
                 _activeWorkerName.isNotEmpty
                     ? 'Running: $_activeWorkerName'
-                    : 'Latest inbox: ${_inbox.last.headline}',
+                    : 'Latest inbox: ${_inbox.first.headline}',
               ),
-              subtitle: _activeWorkerName.isEmpty ? Text(_inbox.last.taskName) : null,
+              subtitle: _activeWorkerName.isEmpty
+                  ? Text(_inbox.first.taskName)
+                  : null,
               trailing: _activeWorkerName.isEmpty
                   ? (_mode == 'playing'
-                      ? FilledButton.icon(
-                          style: FilledButton.styleFrom(
-                            backgroundColor: Colors.redAccent,
-                            foregroundColor: Colors.white,
-                          ),
-                          onPressed: () => widget.bridge.stopPlayback(),
-                          icon: const Icon(Icons.stop, size: 18),
-                          label: const Text('Stop'),
-                        )
-                      : FilledButton.tonalIcon(
-                          onPressed: () {
-                            final item = _inbox.last;
-                            widget.bridge.playInboxAudio(item.id.toString(), item.audioUrl, item.headline);
-                          },
-                          icon: const Icon(Icons.play_arrow, size: 18),
-                          label: const Text('Play'),
-                        ))
+                        ? FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: Colors.redAccent,
+                              foregroundColor: Colors.white,
+                            ),
+                            onPressed: () => widget.bridge.stopPlayback(),
+                            icon: const Icon(Icons.stop, size: 18),
+                            label: const Text('Stop'),
+                          )
+                        : FilledButton.tonalIcon(
+                            onPressed: () {
+                              final item = _inbox.first;
+                              widget.bridge.playInboxAudio(
+                                item.id.toString(),
+                                item.audioUrl,
+                                item.headline,
+                              );
+                            },
+                            icon: const Icon(Icons.play_arrow, size: 18),
+                            label: const Text('Play'),
+                          ))
                   : null,
             ),
           ),
@@ -848,13 +1242,19 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (_partial.isNotEmpty) ...[
-                    const Text('Live Transcript', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Text(
+                      'Live Transcript',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
                     const SizedBox(height: 4),
                     Text(_partial),
                     const SizedBox(height: 10),
                   ],
                   if (_lastReply.isNotEmpty) ...[
-                    const Text('Last Spoken Reply', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Text(
+                      'Last Spoken Reply',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
                     const SizedBox(height: 4),
                     Text(_lastReply),
                   ],
@@ -869,7 +1269,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Quick Command (Text Debug)', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Quick Command (Text Debug)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 8),
                 Row(
                   children: [
@@ -898,16 +1301,32 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   ],
                 ),
                 const SizedBox(height: 12),
-                const Text('Test 4 Cockpit Sound Cues', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Test 4 Cockpit Sound Cues',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    OutlinedButton(onPressed: () => widget.bridge.playCue('rising_chime'), child: const Text('Rising Chime')),
-                    OutlinedButton(onPressed: () => widget.bridge.playCue('inbox_knock'), child: const Text('Inbox Knock')),
-                    OutlinedButton(onPressed: () => widget.bridge.playCue('soft_tick'), child: const Text('Soft Tick')),
-                    OutlinedButton(onPressed: () => widget.bridge.playCue('offline_double_beep'), child: const Text('Offline Beep')),
+                    OutlinedButton(
+                      onPressed: () => widget.bridge.playCue('rising_chime'),
+                      child: const Text('Rising Chime'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () => widget.bridge.playCue('inbox_knock'),
+                      child: const Text('Inbox Knock'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () => widget.bridge.playCue('soft_tick'),
+                      child: const Text('Soft Tick'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () =>
+                          widget.bridge.playCue('offline_double_beep'),
+                      child: const Text('Offline Beep'),
+                    ),
                   ],
                 ),
               ],
@@ -940,11 +1359,18 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
         itemCount: _inbox.length,
         itemBuilder: (ctx, i) {
           final item = _inbox[i];
+          final isPlaying =
+              _mode == 'playing' && _playingItemId == item.id.toString();
           return Card(
             margin: const EdgeInsets.only(bottom: 12),
             child: ExpansionTile(
-              title: Text(item.headline, style: const TextStyle(fontWeight: FontWeight.w600)),
-              subtitle: Text('${item.taskName} • ${item.status} • ${item.priority}'),
+              title: Text(
+                item.headline,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                '${item.taskName} • ${item.status} • ${item.priority}',
+              ),
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -957,6 +1383,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         spacing: 8,
                         children: [
                           FilledButton.tonalIcon(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: isPlaying ? null : Colors.green,
+                              foregroundColor: isPlaying ? null : Colors.white,
+                            ),
                             onPressed: () => widget.bridge.playInboxAudio(
                               item.id.toString(),
                               item.audioUrl,
@@ -967,8 +1397,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                           ),
                           FilledButton.icon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: Colors.redAccent,
-                              foregroundColor: Colors.white,
+                              backgroundColor: isPlaying
+                                  ? Colors.redAccent
+                                  : null,
+                              foregroundColor: isPlaying ? Colors.white : null,
                             ),
                             onPressed: () => widget.bridge.stopPlayback(),
                             icon: const Icon(Icons.stop),
@@ -986,8 +1418,20 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                           ),
                           TextButton.icon(
                             onPressed: () async {
-                              await _api.archiveInbox(item.id);
-                              await _refreshFlightsAndInbox();
+                              try {
+                                await _api.archiveInbox(item.id);
+                                await _refreshFlightsAndInbox();
+                              } catch (err) {
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        'Could not archive item: $err',
+                                      ),
+                                    ),
+                                  );
+                                }
+                              }
                             },
                             icon: const Icon(Icons.archive_outlined),
                             label: const Text('Archive'),
@@ -1015,7 +1459,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Phase 0 Hardware Spike Suite', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Phase 0 Hardware Spike Suite',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 10),
                 Wrap(
                   spacing: 8,
@@ -1026,7 +1473,7 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                         final rep = await widget.bridge.runAudioRouteSpike();
                         setState(() => _spikeReport = rep.toString());
                       },
-                      child: const Text('Test #1: BT HFP / LE Audio'),
+                      child: const Text('Check microphone route'),
                     ),
                     ElevatedButton(
                       onPressed: () => widget.bridge.runVpnPingProbe(),
@@ -1040,26 +1487,43 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 ),
                 if (_spikeReport.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  SelectableText(_spikeReport, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+                  SelectableText(
+                    _spikeReport,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12,
+                    ),
+                  ),
                 ],
                 if (_eventLog.isNotEmpty) ...[
                   const SizedBox(height: 10),
-                  const Text('Media Button / Focus Log', style: TextStyle(fontWeight: FontWeight.bold)),
+                  const Text(
+                    'Media Button / Focus Log',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
                   for (final line in _eventLog.take(6))
-                    Text(line, style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
+                    Text(
+                      line,
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                      ),
+                    ),
                 ],
               ],
             ),
           ),
         ),
-        const SizedBox(height: 12),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Voice Flight Recorder (Last 24h)', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Voice Flight Recorder (Last 24h)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 8),
                 if (_flights.isEmpty)
                   const Text('No recorded turns yet.')
@@ -1068,7 +1532,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                     ListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
-                      title: Text(r.transcript.isEmpty ? '(empty)' : r.transcript),
+                      title: Text(
+                        r.transcript.isEmpty ? '(empty)' : r.transcript,
+                      ),
                       subtitle: Text(
                         '${r.lane} • stt=${r.sttMs.round()}ms router=${r.routerMs.round()}ms '
                         'tts=${r.ttsFirstMs.round()}ms total=${r.totalMs.round()}ms',
@@ -1079,6 +1545,131 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildDeeperAiSettingsCard() {
+    final config = _deeperAiConfig;
+    final choices = <({String key, String modelId, String effort, String label})>[
+      for (final option in config?.modelOptions ?? <DeeperAiModelOption>[])
+        for (final effort
+            in option.backend.isEmpty
+                ? config!.reasoningEfforts
+                : [option.effort])
+          (
+            key: '${option.id}|$effort',
+            modelId: option.id,
+            effort: effort,
+            label: option.backend.isEmpty
+                ? '${option.label} · ${effort == 'xhigh' ? 'XHigh' : effort} effort'
+                : option.label,
+          ),
+    ];
+    final selectedKey = '$_deeperModelId|$_deeperReasoningEffort';
+    final hasSelection = choices.any((choice) => choice.key == selectedKey);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Deeper AI',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            const Text('Choose the configuration for new detailed answers.'),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: InputDecorator(
+                    decoration: const InputDecoration(
+                      labelText: 'AI configuration',
+                      border: OutlineInputBorder(),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        key: const Key('deeper-ai-combo'),
+                        value: hasSelection ? selectedKey : null,
+                        isExpanded: true,
+                        itemHeight: null,
+                        menuMaxHeight: 360,
+                        hint: Text(
+                          config == null
+                              ? 'Configurations unavailable'
+                              : 'Choose a configuration',
+                        ),
+                        selectedItemBuilder: (context) => [
+                          for (final choice in choices)
+                            Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(
+                                choice.label,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        items: [
+                          for (final choice in choices)
+                            DropdownMenuItem<String>(
+                              value: choice.key,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 10,
+                                ),
+                                child: Text(choice.label),
+                              ),
+                            ),
+                        ],
+                        onChanged:
+                            config == null ||
+                                _savingDeeperAi ||
+                                _refreshingDeeperAi
+                            ? null
+                            : (key) {
+                                if (key == null || key == selectedKey) return;
+                                final choice = choices.firstWhere(
+                                  (choice) => choice.key == key,
+                                );
+                                unawaited(
+                                  _saveDeeperAiSettings(
+                                    modelId: choice.modelId,
+                                    reasoningEffort: choice.effort,
+                                  ),
+                                );
+                              },
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const Key('deeper-ai-refresh'),
+                  tooltip: 'Refresh model choices',
+                  onPressed: _refreshingDeeperAi || _savingDeeperAi
+                      ? null
+                      : _refreshDeeperAiChoices,
+                  icon: _refreshingDeeperAi
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 20),
+                ),
+              ],
+            ),
+            if (_savingDeeperAi)
+              const LinearProgressIndicator(key: Key('deeper-ai-saving')),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1097,11 +1688,17 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
           controller: scrollCtrl,
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
           children: const [
-            Text('Quick User Guide', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+            Text(
+              'Quick User Guide',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 6),
             Text('Simple plain-English cheat sheet for eyes-free use.'),
             SizedBox(height: 16),
-            Text('1. Getting Started', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(
+              '1. Getting Started',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 4),
             Text(
               '• Tap "Arm Voice Session" once.\n'
@@ -1110,10 +1707,14 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               '• Tapping Stop or Cancel pauses auto-listening until you tap Capture or your earbud.',
             ),
             SizedBox(height: 14),
-            Text('2. Key Phrases', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(
+              '2. Key Phrases',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 4),
             Text(
               '• "send it" — finish and send right away\n'
+              '• "delete it" — discard this recording and start a fresh one\n'
               '• "cancel it" / "never mind" — throw away what you just said\n'
               '• "stop" / "pause" — stop talking right now\n'
               '• "next" / "skip" — jump to the next inbox item\n'
@@ -1122,7 +1723,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               '• "what\'s waiting?" — hear a quick inbox summary',
             ),
             SizedBox(height: 14),
-            Text('3. Fast Built-In Commands', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(
+              '3. Fast Built-In Commands',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 4),
             Text(
               '• "Email myself the last report" — sends via Project Manager Proton SMTP (always asks Yes/No first!)\n'
@@ -1133,7 +1737,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               '• "Mail status" — verifies Proton SMTP is ready',
             ),
             SizedBox(height: 14),
-            Text('4. The 4 Sound Cues', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(
+              '4. The 4 Sound Cues',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 4),
             Text(
               '• Rising chime — heard you and sent it (or confirmed)\n'
@@ -1142,7 +1749,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
               '• Low double-beep — offline, error, or needs a Yes/No answer',
             ),
             SizedBox(height: 14),
-            Text('5. Teach It (No Retraining)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+            Text(
+              '5. Teach It (No Retraining)',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+            ),
             SizedBox(height: 4),
             Text(
               '• "No, next time always..." — saves a plain-English rule immediately\n'
@@ -1163,9 +1773,17 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             color: const Color(0xFF0E2F24),
             margin: const EdgeInsets.only(bottom: 12),
             child: ListTile(
-              leading: const Icon(Icons.system_update, color: Color(0xFF34D399)),
-              title: const Text('APK Update Available', style: TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text('New build ${_manifest!.buildId} ready to install'),
+              leading: const Icon(
+                Icons.system_update,
+                color: Color(0xFF34D399),
+              ),
+              title: const Text(
+                'APK Update Available',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: Text(
+                'New build ${_manifest!.buildId} ready to install',
+              ),
               trailing: FilledButton(
                 onPressed: _openUpdatePage,
                 child: const Text('Update'),
@@ -1178,8 +1796,13 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: SwitchListTile(
               key: const Key('developer-mode-switch'),
               contentPadding: EdgeInsets.zero,
-              title: const Text('Developer Mode', style: TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: const Text('Show technical Cockpit controls, sound cues, diagnostics, and flight recorder'),
+              title: const Text(
+                'Developer Mode',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: const Text(
+                'Show technical Cockpit controls, sound cues, diagnostics, and flight recorder',
+              ),
               value: _developerMode,
               onChanged: (val) async {
                 setState(() {
@@ -1199,13 +1822,18 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Voice Defaults', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Voice Defaults',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 4),
                 ..._buildVoiceOptionsControls(),
               ],
             ),
           ),
         ),
+        const SizedBox(height: 12),
+        _buildDeeperAiSettingsCard(),
         const SizedBox(height: 12),
         Card(
           child: Padding(
@@ -1216,7 +1844,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 Row(
                   children: [
                     const Expanded(
-                      child: Text('Server & OTA Update', style: TextStyle(fontWeight: FontWeight.bold)),
+                      child: Text(
+                        'Server & OTA Update',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                     IconButton(
                       key: const Key('settings-guide-button'),
@@ -1238,12 +1869,17 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 const SizedBox(height: 8),
                 Text('Installed build: $kBuildId'),
                 if (_manifest?.available == true)
-                  Text('Server APK: ${_manifest!.buildId}${_hasNewerApk ? ' (update available!)' : ' (up to date)'}'),
+                  Text(
+                    'Server APK: ${_manifest!.buildId}${_hasNewerApk ? ' (update available!)' : ' (up to date)'}',
+                  ),
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   children: [
-                    FilledButton(onPressed: _saveSettings, child: const Text('Save')),
+                    FilledButton(
+                      onPressed: _saveSettings,
+                      child: const Text('Save'),
+                    ),
                     OutlinedButton.icon(
                       onPressed: _openUpdatePage,
                       icon: const Icon(Icons.system_update),
@@ -1257,7 +1893,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                   contentPadding: EdgeInsets.zero,
                   leading: const Icon(Icons.menu_book_outlined),
                   title: const Text('Quick User Guide'),
-                  subtitle: const Text('Key phrases, fast commands, and sound cues in plain English'),
+                  subtitle: const Text(
+                    'Key phrases, fast commands, and sound cues in plain English',
+                  ),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: _showUserGuideSheet,
                 ),
@@ -1272,7 +1910,15 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('5 Local Reflex Phrases (Hard Cap)', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  '5 Local Reflex Phrases (Hard Cap)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Saved for offline/future local matching; live sessions use server streaming STT.',
+                  style: TextStyle(fontSize: 12, color: Colors.white70),
+                ),
                 const SizedBox(height: 8),
                 for (final entry in _phraseCtrls.entries)
                   Padding(
@@ -1297,7 +1943,10 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Correction Log (vocab.txt + rules.md)', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text(
+                  'Correction Log (vocab.txt + rules.md)',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _vocabCtrl,
@@ -1321,12 +1970,28 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
                 const SizedBox(height: 8),
                 FilledButton.tonal(
                   onPressed: () async {
-                    await _api.saveVocabText(_vocabCtrl.text);
-                    await _api.saveRulesMarkdown(_rulesCtrl.text);
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Updated vocab.txt and rules.md on server')),
-                      );
+                    try {
+                      await _api.saveVocabText(_vocabCtrl.text);
+                      await _api.saveRulesMarkdown(_rulesCtrl.text);
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Updated vocab.txt and rules.md on server',
+                            ),
+                          ),
+                        );
+                      }
+                    } catch (err) {
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Could not update correction log: $err',
+                            ),
+                          ),
+                        );
+                      }
                     }
                   },
                   child: const Text('Push Correction Log'),
@@ -1346,6 +2011,9 @@ class _CockpitHomeScreenState extends State<CockpitHomeScreen>
       borderRadius: BorderRadius.circular(999),
       border: Border.all(color: color.withValues(alpha: 0.5)),
     ),
-    child: Text(label, style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600)),
+    child: Text(
+      label,
+      style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600),
+    ),
   );
 }

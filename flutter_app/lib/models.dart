@@ -1,3 +1,26 @@
+class WorkerJob {
+  const WorkerJob({
+    required this.id,
+    required this.name,
+    required this.startedAt,
+    this.progress = '',
+  });
+
+  final String id;
+  final String name;
+  final DateTime startedAt;
+  final String progress;
+
+  factory WorkerJob.fromJson(Map<String, Object?> json) => WorkerJob(
+    id: json['job_id'].toString(),
+    name: (json['task_name'] ?? 'Background task').toString(),
+    startedAt:
+        DateTime.tryParse((json['created_at'] ?? '').toString()) ??
+        DateTime.now(),
+    progress: (json['progress'] ?? '').toString(),
+  );
+}
+
 class CockpitHealth {
   const CockpitHealth({
     required this.ok,
@@ -36,6 +59,57 @@ class CockpitHealth {
     agyAvailable: json['agy_available'] == true,
     activeWorkers: (json['active_workers'] as num?)?.toInt() ?? 0,
     pendingInbox: (json['pending_inbox'] as num?)?.toInt() ?? 0,
+  );
+}
+
+class DeeperAiModelOption {
+  const DeeperAiModelOption({
+    required this.id,
+    required this.label,
+    this.backend = '',
+    this.model = '',
+    this.effort = '',
+  });
+
+  final String id;
+  final String label;
+  final String backend;
+  final String model;
+  final String effort;
+
+  factory DeeperAiModelOption.fromJson(Map<String, Object?> json) =>
+      DeeperAiModelOption(
+        id: (json['id'] ?? '').toString(),
+        label: (json['label'] ?? json['id'] ?? '').toString(),
+        backend: (json['backend'] ?? '').toString(),
+        model: (json['model'] ?? '').toString(),
+        effort: (json['effort'] ?? '').toString(),
+      );
+}
+
+class DeeperAiConfig {
+  const DeeperAiConfig({
+    required this.modelId,
+    required this.reasoningEffort,
+    required this.modelOptions,
+    required this.reasoningEfforts,
+  });
+
+  final String modelId;
+  final String reasoningEffort;
+  final List<DeeperAiModelOption> modelOptions;
+  final List<String> reasoningEfforts;
+
+  factory DeeperAiConfig.fromJson(Map<String, Object?> json) => DeeperAiConfig(
+    modelId: (json['model_id'] ?? 'codex:gpt-6.1-sol:high').toString(),
+    reasoningEffort: (json['reasoning_effort'] ?? 'high').toString(),
+    modelOptions: ((json['model_options'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((row) => DeeperAiModelOption.fromJson(row.cast<String, Object?>()))
+        .toList(growable: false),
+    reasoningEfforts: ((json['reasoning_efforts'] as List?) ?? const [])
+        .map((value) => value.toString())
+        .toList(growable: false),
   );
 }
 
@@ -155,12 +229,13 @@ class ApkManifestInfo {
   final int sizeBytes;
   final String builtAt;
 
-  factory ApkManifestInfo.fromJson(Map<String, Object?> json) => ApkManifestInfo(
-    available: json['available'] == true,
-    buildId: (json['build_id'] ?? '').toString(),
-    sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
-    builtAt: (json['built_at'] ?? '').toString(),
-  );
+  factory ApkManifestInfo.fromJson(Map<String, Object?> json) =>
+      ApkManifestInfo(
+        available: json['available'] == true,
+        buildId: (json['build_id'] ?? '').toString(),
+        sizeBytes: (json['size_bytes'] as num?)?.toInt() ?? 0,
+        builtAt: (json['built_at'] ?? '').toString(),
+      );
 }
 
 class ReflexPhrases {

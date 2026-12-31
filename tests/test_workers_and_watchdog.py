@@ -66,3 +66,44 @@ def test_summarizer_error_and_needs_input() -> None:
   assert msg.startswith("Code deploy task is asking:")
   err = summarize_for_speech("Nightly build", "", "failed", error="429 quota exceeded")
   assert "Nightly build failed." in err and "quota" in err.lower()
+
+
+def test_answer_only_job_ignores_needs_input_heuristic(tmp_path: Path, monkeypatch) -> None:
+  import json
+  import stat
+  import textwrap
+
+  fake_codex = tmp_path / "fake_codex.py"
+  fake_codex.write_text(
+    textwrap.dedent(
+      """\
+      #!/usr/bin/env python3
+      import json, sys
+      sys.stdin.read()
+      print(json.dumps({"type": "thread.started", "thread_id": "01a2b292-2b82-7ed1-a923-e55c15a5d177"}), flush=True)
+      print(json.dumps({"type": "item.completed", "item": {"id": "1", "type": "agent_message", "phase": "final_answer", "text": "Please confirm before deploying or use the [y/N] flag."}}), flush=True)
+      print(json.dumps({"type": "turn.completed", "usage": {}}), flush=True)
+      """
+    ),
+    encoding="utf-8",
+  )
+  fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+  monkeypatch.setenv("VOICE_CODEX_BIN", str(fake_codex))
+
+  settings = Settings(
+    state_dir=tmp_path,
+    models_dir=tmp_path / "models",
+    scan_root=tmp_path,
+    answer_fallback_models="",
+  )
+  settings.ensure_dirs()
+  store = VoiceStateStore(settings.db_path)
+  done: list[tuple[str, str]] = []
+  wm = WorkerManager(settings=settings, store=store, on_job_event=lambda job, status: done.append((job["job_id"], status)))
+  job = wm.submit_job(task_name="Deploy guide", prompt="How do I deploy?", backend="codex", answer_only=True)
+
+  deadline = time.monotonic() + 5.0
+  while time.monotonic() < deadline and not done:
+    time.sleep(0.05)
+
+  assert done == [(job["job_id"], "complete")]

@@ -1,4 +1,4 @@
-"""Tests for Lane 0 fast-path, compound commands, Safety Gate, and zero-GPU Ollama router payload."""
+"""Tests for Lane 0 fast-path, compound commands, Safety Gate, and model routing fallback."""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 from server.config import Settings
 from server.correction_log import CorrectionLog
-from server.router import FrontDeskRouter
+from server.router import FrontDeskRouter, RouterDecision
 from server.scripts_lane import ScriptContext, ScriptRegistry
 from server.state import VoiceStateStore
 
@@ -22,8 +21,7 @@ def _make_router(tmp_path: Path, provider: str = "heuristic") -> tuple[FrontDesk
     state_dir=tmp_path,
     scan_root=tmp_path,
     router_provider=provider,
-    router_ollama_url="http://127.0.0.1:11434",
-    router_model="qwen3.5:4b-q4_K_M",
+    router_model="gpt-6-luna",
     router_timeout_s=1.0,
   )
   store = VoiceStateStore(settings.db_path)
@@ -102,67 +100,67 @@ async def test_compound_utterance_and_confirmation(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ollama_zero_gpu_payload_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  router, _, _, _ = _make_router(tmp_path, provider="ollama")
-  captured: dict[str, Any] = {}
+async def test_codex_router_unavailable_falls_back_to_heuristic(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  router, _, _, _ = _make_router(tmp_path, provider="codex")
 
-  class FakeResp:
-    status_code = 200
+  async def unavailable(*_args: Any, **_kwargs: Any) -> None:
+    return None
 
-    def json(self) -> dict[str, Any]:
-      return {
-        "message": {
-          "content": json.dumps(
-            {
-              "lane": "laneB",
-              "actions": [{"type": "script", "name": "time_check", "args": {}}],
-              "spoken_reply": "",
-              "cue": "",
-            }
-          )
-        }
-      }
-
-  class FakeClient:
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-      pass
-
-    async def __aenter__(self) -> "FakeClient":
-      return self
-
-    async def __aexit__(self, *args: Any) -> None:
-      return None
-
-    async def post(self, url: str, json: dict[str, Any]) -> FakeResp:
-      captured["url"] = url
-      captured["payload"] = json
-      return FakeResp()
-
-  monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
-  d = await router.route("could you please check the clock for me", {"mode": "idle"})
-  assert d.provider.startswith("ollama:")
-  assert d.actions[0]["name"] == "time_check"
-  assert captured["payload"]["think"] is False
-  assert captured["payload"]["format"] == "json"
-  assert captured["payload"]["options"]["num_gpu"] == 0
-
-  # Verify timeout/error falls back cleanly to heuristic router.
-  class BrokenClient(FakeClient):
-    async def post(self, url: str, json: dict[str, Any]) -> FakeResp:
-      raise httpx.ReadTimeout("timeout")
-
-  monkeypatch.setattr(httpx, "AsyncClient", BrokenClient)
+  monkeypatch.setattr(router, "_route_codex", unavailable)
   d_fb = await router.route("build a dark mode toggle for the dashboard", {"mode": "idle"})
   assert d_fb.provider == "heuristic"
   assert d_fb.lane == "laneC"
 
+  for request in ("Translate good morning to German", "What is 17 times 8?", "Write a quick thank-you note"):
+    d_fb = await router.route(request)
+    assert d_fb.lane == "laneC"
+    assert [(a["type"], a["prompt"]) for a in d_fb.actions] == [("answer_question", request)]
+    assert d_fb.spoken_reply == ""
+
 
 @pytest.mark.asyncio
-async def test_default_settings_use_agy_helium() -> None:
+@pytest.mark.parametrize(
+  "classifier_result",
+  [
+    RouterDecision(lane="escalate", provider="codex:gpt-6-luna"),
+    RouterDecision(lane="direct", spoken_reply="I don't know how to answer that.", provider="codex:gpt-6-luna"),
+    RouterDecision(lane="direct", spoken_reply="I will forward your request to a deeper agent.", provider="codex:gpt-6-luna"),
+    RouterDecision(lane="laneB", actions=[{"type": "script", "name": "download_link"}], provider="codex:gpt-6-luna"),
+    RouterDecision(lane="laneB", actions=[{"type": ["script"]}], provider="codex:gpt-6-luna"),
+  ],
+)
+async def test_unanswered_turn_hands_the_original_request_to_codex(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, classifier_result: RouterDecision
+) -> None:
+  router, _, _, _ = _make_router(tmp_path, provider="codex")
+
+  async def fallback(*args: Any) -> RouterDecision:
+    return classifier_result
+
+  monkeypatch.setattr(router, "_route_codex", fallback)
+  request = "Where can I find the download link for the app?"
+  decision = await router.route(request)
+  assert decision.lane == "laneC"
+  assert [(a["type"], a["prompt"]) for a in decision.actions] == [("answer_question", request)]
+  assert not decision.spoken_reply
+
+  async def answer(*args: Any) -> RouterDecision:
+    return RouterDecision(lane="direct", spoken_reply="Good morning is Guten Morgen.", provider="codex:gpt-6-luna")
+
+  monkeypatch.setattr(router, "_route_codex", answer)
+  simple = await router.route("Translate good morning into German.")
+  assert simple.lane == "direct"
+  assert not simple.actions
+
+
+@pytest.mark.asyncio
+async def test_default_settings_use_codex() -> None:
   cfg = Settings()
-  assert cfg.router_provider == "agy_helium"
-  assert cfg.router_model == "gemini-helium-low"
-  assert cfg.router_timeout_s == 6.0
+  assert cfg.router_provider == "codex"
+  assert cfg.router_model == "gpt-6-luna"
+  assert cfg.router_timeout_s == 60.0
 
 
 @pytest.mark.asyncio
@@ -262,3 +260,32 @@ async def test_helium_router_direct_laneB_compound_and_fallback(tmp_path: Path) 
   d_fb = await router.route("build a new chart component", {"mode": "idle"})
   assert d_fb.provider == "heuristic"
   assert d_fb.lane == "laneC"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  "reply",
+  [
+    "No, don't do it!",
+    "Please don't proceed",
+    "Not okay, cancel",
+    "Yes, stop",
+    "Do not confirm",
+    "Wait, hold on",
+    "No, don’t go ahead",
+  ],
+)
+async def test_confirmation_negations_never_confirm(tmp_path: Path, reply: str) -> None:
+  router, store, _, _ = _make_router(tmp_path, provider="heuristic")
+  conf = store.create_confirmation(
+    task_name="send_email",
+    action={"type": "script", "name": "external_action_demo", "args": {}},
+    prompt_text="Send email?",
+    mode="hard_yn",
+    ttl_sec=20.0,
+  )
+  decision = await router.route(reply, {"mode": "idle"})
+  assert decision.lane == "confirm"
+  assert decision.actions == [
+    {"type": "confirm_action", "action_id": conf["action_id"], "decision": "cancel"}
+  ]

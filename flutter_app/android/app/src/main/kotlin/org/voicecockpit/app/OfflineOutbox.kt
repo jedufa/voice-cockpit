@@ -20,7 +20,7 @@ class OfflineOutbox(context: Context) {
     private val draining = AtomicBoolean(false)
     private val http = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .build()
 
     fun enqueuePcm16(

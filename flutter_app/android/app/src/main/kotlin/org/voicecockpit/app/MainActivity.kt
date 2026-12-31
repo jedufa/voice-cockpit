@@ -24,8 +24,20 @@ class MainActivity : FlutterActivity() {
 
     private var cockpitService: VoiceCockpitService? = null
     private var serviceBound = false
+    private data class CaptureOptions(
+        val autoSend: Boolean,
+        val silenceSec: Int,
+        val handsFree: Boolean,
+        val allowSpeaker: Boolean,
+    )
+
     private var eventSink: EventChannel.EventSink? = null
     private var pendingStartUrl: String? = null
+    private var pendingServerUrl: String? = null
+    private var pendingCaptureOptions: CaptureOptions? = null
+    private var pendingPhrases: Map<String, String>? = null
+    private var pendingInboxQueue: List<Map<String, Any?>>? = null
+    private var pendingPermissionResult: MethodChannel.Result? = null
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -34,10 +46,32 @@ class MainActivity : FlutterActivity() {
             svc?.setEventListener { evt ->
                 eventSink?.success(evt)
             }
-            val pending = pendingStartUrl
-            if (pending != null && svc != null) {
-                pendingStartUrl = null
-                svc.startSession(pending)
+            if (svc != null) {
+                pendingServerUrl?.let {
+                    pendingServerUrl = null
+                    svc.setServerUrl(it)
+                }
+                pendingCaptureOptions?.let {
+                    pendingCaptureOptions = null
+                    svc.setCaptureOptions(
+                        autoSend = it.autoSend,
+                        silenceSec = it.silenceSec,
+                        handsFree = it.handsFree,
+                        allowSpeaker = it.allowSpeaker,
+                    )
+                }
+                pendingPhrases?.let {
+                    pendingPhrases = null
+                    svc.reflexEngine.config = ReflexPhraseConfig.fromMap(it)
+                }
+                pendingInboxQueue?.let {
+                    pendingInboxQueue = null
+                    svc.updateInboxQueue(it)
+                }
+                pendingStartUrl?.let {
+                    pendingStartUrl = null
+                    svc.startSession(it)
+                }
             }
         }
 
@@ -82,9 +116,13 @@ class MainActivity : FlutterActivity() {
                         ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
                     }
                     if (missing.isNotEmpty()) {
+                        pendingPermissionResult?.success(false)
+                        pendingPermissionResult = result
                         ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMS)
+                    } else {
+                        cockpitService?.refreshForegroundServiceType()
+                        result.success(true)
                     }
-                    result.success(missing.isEmpty())
                 }
                 "startSession" -> {
                     val url = call.argument<String>("serverUrl")
@@ -102,7 +140,11 @@ class MainActivity : FlutterActivity() {
                 }
                 "setServerUrl" -> {
                     val url = call.argument<String>("serverUrl").orEmpty()
-                    svc?.setServerUrl(url)
+                    if (svc != null) {
+                        svc.setServerUrl(url)
+                    } else if (url.isNotBlank()) {
+                        pendingServerUrl = url
+                    }
                     result.success(true)
                 }
                 "startCapture" -> {
@@ -145,13 +187,19 @@ class MainActivity : FlutterActivity() {
                 }
                 "syncInboxQueue" -> {
                     val raw = call.argument<List<Map<String, Any?>>>("items").orEmpty()
-                    svc?.updateInboxQueue(raw)
+                    if (svc != null) {
+                        svc.updateInboxQueue(raw)
+                    } else {
+                        pendingInboxQueue = raw
+                    }
                     result.success(true)
                 }
                 "setPhrases" -> {
                     val map = call.argument<Map<String, String>>("phrases")
                     if (svc != null) {
                         svc.reflexEngine.config = ReflexPhraseConfig.fromMap(map)
+                    } else if (map != null) {
+                        pendingPhrases = map
                     }
                     result.success(true)
                 }
@@ -160,12 +208,16 @@ class MainActivity : FlutterActivity() {
                     val silenceSec = call.argument<Int>("silenceAutoSendSec") ?: 10
                     val handsFree = call.argument<Boolean>("handsFreeLoop") ?: true
                     val allowSpeaker = call.argument<Boolean>("allowSpeakerKnocks") ?: true
-                    svc?.setCaptureOptions(
-                        autoSend = autoSend,
-                        silenceSec = silenceSec,
-                        handsFree = handsFree,
-                        allowSpeaker = allowSpeaker,
-                    )
+                    if (svc != null) {
+                        svc.setCaptureOptions(
+                            autoSend = autoSend,
+                            silenceSec = silenceSec,
+                            handsFree = handsFree,
+                            allowSpeaker = allowSpeaker,
+                        )
+                    } else {
+                        pendingCaptureOptions = CaptureOptions(autoSend, silenceSec, handsFree, allowSpeaker)
+                    }
                     result.success(true)
                 }
                 "runAudioRouteSpike" -> {
@@ -194,7 +246,23 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_PERMS) {
+            cockpitService?.refreshForegroundServiceType()
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            pendingPermissionResult?.success(hasMic)
+            pendingPermissionResult = null
+        }
+    }
+
     override fun onDestroy() {
+        pendingPermissionResult = null
         if (serviceBound) {
             cockpitService?.setEventListener(null)
             unbindService(conn)

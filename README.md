@@ -28,7 +28,7 @@ Standalone prototype of an **eyes-free, hands-free personal voice terminal** pai
 - **CPU speech recognition and synthesis**:
   - **Streaming CPU STT**: `sherpa-onnx` Zipformer English int8 transducer (`runtime/models/stt/`) with hotword boosting from `vocab.txt`
   - **Streaming CPU TTS**: `piper-tts` (`en_US-lessac-medium.onnx`) sentence-by-sentence streaming + pre-rendered `.wav` inbox briefings (HTTP Range seekable)
-  - **Front-Desk Router**: Deterministic **Lane 0** fast-path (<5ms) + persistent warm `agy` **Helium instant** (`gemini-helium-low`, `stream-json`, no tools) with direct conversational reply lane and heuristic fallback
+  - **Front-Desk Router**: Deterministic **Lane 0** fast path plus Codex `gpt-6-luna` at high reasoning effort for direct replies and routing. Known commands still work if the model is unavailable. Unanswered questions go to a read-only deeper model, with the answer delivered to the inbox.
   - **Lane B Whitelisted Scripts**: `server_status`, `list_repos`, `git_status_all`, `read_file_excerpt`, `inbox_summary`, `time_check`, plus `deploy_staging` (`undo_5s`) and `external_action_demo` (`hard_yn`) Safety Gate demos
   - **Lane C Heavy Workers**: Isolated `agy` / `codex` process groups with `--conversation <uuid>` resume
   - **Deterministic Watchdog**: Pure Python stall/error/rate-limit monitor + spoken briefing generator + anti-spam inbox batching
@@ -36,6 +36,9 @@ Standalone prototype of an **eyes-free, hands-free personal voice terminal** pai
   - **Voice Flight Recorder**: Rolling 24h per-stage latency telemetry (`stt_ms`, `router_ms`, `tts_first_ms`, `total_ms`)
 - **Android Thin Client** (`org.voicecockpit.app`):
   - Native Kotlin `VoiceCockpitService` (`foregroundServiceType="microphone|mediaPlayback"`) with `MediaSessionCompat`, `AudioFocusHelper`, 4 synthesized Hann-windowed cockpit cues, 1-second VPN ACK watchdog, `OfflineOutbox` auto-drain, 30-min rolling auto-shutdown, 90–120s long-pause prompt, 4-second reply window, and Phase 0 hardware spike suite.
+  - Say **stop** or **pause** during inbox playback or a spoken reply. The app opens a microphone stream to the home server during playback for these controls and closes it when playback ends. **Stop Speaking** is also available on screen.
+  - The listening screen shows the microphone Android is using. Voice Cockpit requests a headset microphone for commands and playback controls. Classic Bluetooth uses its call audio profile while that microphone is active.
+  - While recording, say **delete it** and pause. Voice Cockpit drops the draft and opens a fresh recording. The **Cancel** button also discards an unsent recording and works offline.
   - Simplified Mode: **Voice**, **Inbox**, **Settings**. Developer Mode adds **Cockpit** and **Diagnostics**.
 
 ## Quick Start
@@ -78,3 +81,14 @@ Open **`http://<your-vpn-ip>:8820/update`** on your phone to install or update t
 | `VOICE_SEND_MAIL_BIN` | Unset | Optional executable mail helper |
 | `VOICE_PROJECTS_JSON` | Unset | Optional local project label registry |
 | `VOICE_EXTRA_DISK_PATH` | Unset | Optional additional filesystem to show in disk status |
+
+## Codex Worker Wrapper (`bin/codex_worker.py`)
+`bin/codex_worker.py` wraps the local Codex CLI (`codex exec` / `codex exec resume`) with structured `stream-json` progress events, thread resume (`--conversation <uuid>` / `--resume-last`), isolated stderr draining, and process-group timeout/cancel teardown:
+
+```bash
+# Check local Codex CLI & auth availability
+./bin/codex_worker.py --check
+
+# Run a one-off Codex worker task directly
+./bin/codex_worker.py --cwd /path/to/repo --output-format text --prompt "Summarize open TODOs"
+```

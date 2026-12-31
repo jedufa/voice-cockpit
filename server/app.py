@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,16 +18,22 @@ from . import __version__
 from .apk_ota import ApkOtaManager
 from .config import Settings, load_settings
 from .correction_log import CorrectionLog
+from .deeper_ai_config import (
+  deeper_ai_config_response,
+  get_deeper_ai_config,
+  save_deeper_ai_config,
+)
 from .router import FrontDeskRouter
 from .scripts_lane import ScriptContext, ScriptRegistry
 from .state import VoiceStateStore
-from .stt import StreamingSttEngine
+from .stt import DISCARD_KEYWORDS, StreamingSttEngine
 from .tts import StreamingTtsEngine
 from .voice_ws import VoiceWsHub, _public_inbox_item
 from .watchdog import DeterministicWatchdog
-from .workers import WorkerManager, find_agy_binary, find_codex_binary
+from .workers import WorkerManager, find_agy_binary, find_codex_binary, find_codex_wrapper
 
 UPDATE_PAGE_PATH = Path(__file__).resolve().with_name("update_page.html")
+CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 class AppServices:
@@ -156,15 +163,38 @@ def create_app(
       "router_warm": svc.router.is_warm,
       "agy_available": bool(find_agy_binary()),
       "codex_available": bool(find_codex_binary()),
+      "codex_wrapper_available": bool(find_codex_wrapper(svc.settings.codex_worker_wrapper)),
       "connected_clients": svc.hub.connected_count if svc.hub else 0,
       "active_workers": svc.workers.active_count(),
       "pending_inbox": svc.store.count_pending_inbox(),
     }
 
+  @app.get("/settings/deeper-ai")
+  async def read_deeper_ai_settings(refresh: bool = False) -> dict[str, Any]:
+    config = get_deeper_ai_config(svc.store, svc.settings)
+    return await asyncio.to_thread(deeper_ai_config_response, config, force_refresh=refresh)
+
+  @app.put("/settings/deeper-ai")
+  async def write_deeper_ai_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+      config = save_deeper_ai_config(
+        svc.store,
+        model_id=str(payload.get("model_id") or ""),
+        reasoning_effort=str(payload.get("reasoning_effort") or ""),
+      )
+    except ValueError as exc:
+      raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await asyncio.to_thread(deeper_ai_config_response, config)
+
   @app.websocket("/ws/voice")
   async def ws_voice(ws: WebSocket) -> None:
     assert svc.hub is not None
     await svc.hub.serve(ws)
+
+  @app.websocket("/ws/playback-controls")
+  async def ws_playback_controls(ws: WebSocket) -> None:
+    assert svc.hub is not None
+    await svc.hub.serve_playback_controls(ws)
 
   # --- Inbox endpoints (with HTTP Range audio streaming) ---
 
@@ -193,6 +223,7 @@ def create_app(
       # Render lazily if missing.
       audio_path = svc.settings.audio_cache_dir / f"inbox_{item_id}.wav"
       await asyncio.to_thread(svc.tts.render_to_wav, str(item["briefing_text"]), audio_path)
+      svc.store.update_inbox_audio_path(item_id, str(audio_path))
     return _serve_file_with_range(audio_path, request, media_type="audio/wav")
 
   # --- Offline outbox clip upload (strict capture_id idempotency) ---
@@ -202,45 +233,69 @@ def create_app(
     capture_id = str(payload.get("capture_id") or "").strip()
     if not capture_id:
       raise HTTPException(status_code=400, detail="capture_id is required")
+    if not CAPTURE_ID_RE.fullmatch(capture_id):
+      raise HTTPException(status_code=400, detail="invalid capture_id")
     phone_state = payload.get("phone_state") if isinstance(payload.get("phone_state"), dict) else {}
 
     is_new, existing = svc.store.register_capture(capture_id, source="offline", phone_state=phone_state)
-    if not is_new and existing["status"] == "complete":
-      return {"duplicate": True, **existing["decision"]}
+    if not is_new:
+      if existing["status"] in {"complete", "cancelled"}:
+        return {"duplicate": True, **existing["decision"]}
+      if existing["status"] == "received":
+        raise HTTPException(status_code=409, detail="capture already in progress")
 
     raw_b64 = str(payload.get("audio_base64") or "").strip()
     preset_text = str(payload.get("text") or "").strip()
     stt_ms = 0.0
     transcript = preset_text
 
-    if raw_b64:
-      try:
-        audio_bytes = base64.b64decode(raw_b64)
-      except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}") from exc
-      clip_file = svc.settings.clip_cache_dir / f"{capture_id}.wav"
-      clip_file.write_bytes(audio_bytes)
-      if not transcript:
-        stt_res = await asyncio.to_thread(svc.stt.transcribe_wav_bytes, audio_bytes)
-        transcript = stt_res.text
-        stt_ms = stt_res.duration_ms
+    try:
+      if raw_b64:
+        try:
+          audio_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+          raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}") from exc
+        cache_root = svc.settings.clip_cache_dir.resolve()
+        clip_file = (cache_root / f"{capture_id}.wav").resolve()
+        if not clip_file.is_relative_to(cache_root):
+          raise HTTPException(status_code=400, detail="invalid capture_id")
+        if not transcript:
+          stt_res = await asyncio.to_thread(svc.stt.transcribe_wav_bytes, audio_bytes)
+          if stt_res.keyword == "cancel" and svc.store.get_latest_pending_confirmation() is not None:
+            transcript = f"{stt_res.text} cancel".strip()
+          elif stt_res.keyword in DISCARD_KEYWORDS:
+            result = {"capture_id": capture_id, "cancelled": True}
+            svc.store.complete_capture(capture_id, transcript="", decision=result, status="cancelled")
+            return {"duplicate": False, **result}
+          else:
+            transcript = stt_res.text
+          stt_ms = stt_res.duration_ms
+        clip_file.write_bytes(audio_bytes)
 
-    assert svc.hub is not None
-    result = await svc.hub.process_utterance(
-      capture_id=capture_id,
-      transcript=transcript,
-      phone_state=phone_state,
-      stt_ms=stt_ms,
-      sess=None,
-      stream_tts=False,
-    )
-    return {"duplicate": False, **result}
+      assert svc.hub is not None
+      result = await svc.hub.process_utterance(
+        capture_id=capture_id,
+        transcript=transcript,
+        phone_state=phone_state,
+        stt_ms=stt_ms,
+        sess=None,
+        stream_tts=False,
+      )
+      return {"duplicate": False, **result}
+    except Exception:
+      svc.store.complete_capture(
+        capture_id,
+        transcript=transcript,
+        decision={"capture_id": capture_id, "error": "upload_failed"},
+        status="failed",
+      )
+      raise
 
   # --- Workers & Safety Gate ---
 
   @app.get("/workers")
-  async def list_workers(limit: int = 30) -> dict[str, Any]:
-    jobs = svc.store.list_jobs(limit=max(1, min(100, limit)))
+  async def list_workers(limit: int = 30, active_only: bool = False) -> dict[str, Any]:
+    jobs = svc.store.list_jobs(status="running" if active_only else None, limit=max(1, min(100, limit)))
     return {"jobs": jobs, "active_count": svc.workers.active_count()}
 
   @app.post("/workers/{job_id}/cancel")
@@ -343,15 +398,45 @@ def _serve_file_with_range(path: Path, request: Request, *, media_type: str) -> 
   if not range_header or not range_header.startswith("bytes="):
     return FileResponse(str(path), media_type=media_type, headers={"Accept-Ranges": "bytes"})
 
+  if file_size <= 0:
+    return JSONResponse(
+      {"error": "range_not_satisfiable"},
+      status_code=416,
+      headers={"Content-Range": "bytes */0"},
+    )
+
   spec = range_header[6:].split(",")[0].strip()
+  if "-" not in spec:
+    return JSONResponse(
+      {"error": "invalid_range"},
+      status_code=416,
+      headers={"Content-Range": f"bytes */{file_size}"},
+    )
   start_s, _, end_s = spec.partition("-")
+  start_s = start_s.strip()
+  end_s = end_s.strip()
   try:
-    start = int(start_s) if start_s else 0
-    end = int(end_s) if end_s else file_size - 1
+    if not start_s:
+      # RFC 9110 suffix-byte-range-spec: bytes=-N
+      if not end_s:
+        raise ValueError("empty range")
+      suffix_len = int(end_s)
+      if suffix_len <= 0:
+        raise ValueError("non-positive suffix")
+      start = max(0, file_size - suffix_len)
+      end = file_size - 1
+    else:
+      start = int(start_s)
+      end = int(end_s) if end_s else file_size - 1
+      if start < 0 or end < start or start >= file_size:
+        raise ValueError("out of bounds")
+      end = min(end, file_size - 1)
   except ValueError:
-    return JSONResponse({"error": "invalid_range"}, status_code=416)
-  start = max(0, min(start, file_size - 1))
-  end = max(start, min(end, file_size - 1))
+    return JSONResponse(
+      {"error": "range_not_satisfiable"},
+      status_code=416,
+      headers={"Content-Range": f"bytes */{file_size}"},
+    )
   length = end - start + 1
 
   def iter_bytes() -> Any:

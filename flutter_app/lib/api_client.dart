@@ -39,6 +39,33 @@ class CockpitApiClient {
     }
   }
 
+  Future<DeeperAiConfig> fetchDeeperAiConfig() async {
+    final json = await _json('GET', '/settings/deeper-ai', timeoutSeconds: 30);
+    return DeeperAiConfig.fromJson(json);
+  }
+
+  Future<DeeperAiConfig> refreshDeeperAiConfig() async {
+    final json = await _json(
+      'GET',
+      '/settings/deeper-ai?refresh=true',
+      timeoutSeconds: 30,
+    );
+    return DeeperAiConfig.fromJson(json);
+  }
+
+  Future<DeeperAiConfig> saveDeeperAiConfig({
+    required String modelId,
+    required String reasoningEffort,
+  }) async {
+    final json = await _json(
+      'PUT',
+      '/settings/deeper-ai',
+      body: {'model_id': modelId, 'reasoning_effort': reasoningEffort},
+      timeoutSeconds: 30,
+    );
+    return DeeperAiConfig.fromJson(json);
+  }
+
   Future<List<InboxItem>> fetchInbox({bool includeArchived = false}) async {
     final json = await _json(
       'GET',
@@ -53,6 +80,22 @@ class CockpitApiClient {
 
   Future<void> archiveInbox(int id) async {
     await _json('POST', '/inbox/$id/archive', body: const {});
+  }
+
+  Future<List<WorkerJob>> fetchActiveWorkers() async {
+    final json = await _json('GET', '/workers?active_only=true&limit=100');
+    return ((json['jobs'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((r) => WorkerJob.fromJson(r.cast<String, Object?>()))
+        .toList(growable: false);
+  }
+
+  Future<void> cancelWorker(String jobId) async {
+    await _json(
+      'POST',
+      '/workers/${Uri.encodeComponent(jobId)}/cancel',
+      body: const {},
+    );
   }
 
   Future<List<FlightRecord>> fetchFlightRecorder() async {
@@ -100,9 +143,12 @@ class CockpitApiClient {
     String method,
     String path, {
     Map<String, Object?>? body,
+    int timeoutSeconds = 8,
   }) async {
     final uri = Uri.parse('$_baseUrl$path');
-    final req = await _http.openUrl(method, uri).timeout(const Duration(seconds: 6));
+    final req = await _http
+        .openUrl(method, uri)
+        .timeout(const Duration(seconds: 6));
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (body != null) {
       final bytes = utf8.encode(jsonEncode(body));
@@ -110,8 +156,10 @@ class CockpitApiClient {
       req.contentLength = bytes.length;
       req.add(bytes);
     }
-    final resp = await req.close().timeout(const Duration(seconds: 8));
-    final raw = await resp.transform(const Utf8Decoder(allowMalformed: true)).join();
+    final resp = await req.close().timeout(Duration(seconds: timeoutSeconds));
+    final raw = await resp
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join();
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw HttpException('HTTP ${resp.statusCode}: $raw');
     }

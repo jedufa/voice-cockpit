@@ -12,6 +12,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Persistent WebSocket client with impatient 1-second ACK watchdog for VPN handoff detection.
@@ -20,6 +21,7 @@ class VoiceSocketClient(
     private val onConnected: () -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onTextFrame: (JSONObject) -> Unit,
+    private val onStreamControl: (JSONObject) -> Boolean = { false },
     private val onBinaryFrame: (ByteArray) -> Unit,
     private val onRttMs: (Long) -> Unit,
     private val onAckTimeout: (String) -> Unit,
@@ -41,8 +43,11 @@ class VoiceSocketClient(
         private set
 
     private var reconnectDelayMs = 800L
+    private var reconnectRunnable: Runnable? = null
+    private val socketGen = AtomicLong(0L)
     private val pendingCaptureAcks = ConcurrentHashMap<String, Runnable>()
     private var pendingPingRunnable: Runnable? = null
+    @Volatile
     private var pingSentAt = 0L
 
     private val pingLoop = object : Runnable {
@@ -59,6 +64,8 @@ class VoiceSocketClient(
         serverUrl = baseHttpUrl.trimEnd('/')
         shouldRun = true
         reconnectDelayMs = 800L
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectRunnable = null
         openSocket()
         handler.removeCallbacks(pingLoop)
         handler.postDelayed(pingLoop, 2_000L)
@@ -67,6 +74,9 @@ class VoiceSocketClient(
     fun disconnect() {
         shouldRun = false
         isConnected = false
+        socketGen.incrementAndGet()
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        reconnectRunnable = null
         cancelAllWatchdogs()
         handler.removeCallbacksAndMessages(null)
         ws?.close(1000, "client stop")
@@ -132,6 +142,7 @@ class VoiceSocketClient(
 
     private fun openSocket() {
         if (!shouldRun || serverUrl.isBlank()) return
+        val myGen = socketGen.incrementAndGet()
         ws?.cancel()
         val wsUrl = serverUrl
             .replaceFirst("https://", "wss://")
@@ -139,57 +150,89 @@ class VoiceSocketClient(
         val req = Request.Builder().url(wsUrl).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (socketGen.get() != myGen) {
+                    webSocket.cancel()
+                    return
+                }
                 isConnected = true
                 reconnectDelayMs = 800L
-                handler.post { onConnected() }
+                handler.post {
+                    if (socketGen.get() == myGen) onConnected()
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socketGen.get() != myGen) return
                 try {
                     val obj = JSONObject(text)
                     val type = obj.optString("type")
                     if (type == "pong") {
                         pendingPingRunnable?.let { handler.removeCallbacks(it) }
                         pendingPingRunnable = null
-                        val rtt = (System.currentTimeMillis() - pingSentAt).coerceAtLeast(0L)
-                        handler.post { onRttMs(rtt) }
+                        val sentTs = obj.optLong("ts", pingSentAt).takeIf { it > 0L } ?: pingSentAt
+                        val rtt = (System.currentTimeMillis() - sentTs).coerceAtLeast(0L)
+                        handler.post {
+                            if (socketGen.get() == myGen) onRttMs(rtt)
+                        }
                         return
                     }
                     if (type == "capture_ack") {
                         val cid = obj.optString("capture_id")
                         pendingCaptureAcks.remove(cid)?.let { handler.removeCallbacks(it) }
                     }
-                    handler.post { onTextFrame(obj) }
+                    // Route TTS stream control synchronously on the reader thread so
+                    // start/bytes/end remain strictly ordered with binary PCM frames.
+                    if (onStreamControl(obj)) {
+                        return
+                    }
+                    handler.post {
+                        if (socketGen.get() == myGen) onTextFrame(obj)
+                    }
                 } catch (_: Exception) {
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (socketGen.get() != myGen) return
                 val arr = bytes.toByteArray()
                 onBinaryFrame(arr)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (socketGen.get() != myGen) return
                 isConnected = false
                 cancelAllWatchdogs()
-                handler.post { onDisconnected(t.message ?: "socket failure") }
-                scheduleReconnect()
+                handler.post {
+                    if (socketGen.get() == myGen) onDisconnected(t.message ?: "socket failure")
+                }
+                scheduleReconnect(myGen)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socketGen.get() != myGen) return
                 isConnected = false
                 cancelAllWatchdogs()
-                handler.post { onDisconnected(reason.ifBlank { "closed($code)" }) }
-                scheduleReconnect()
+                handler.post {
+                    if (socketGen.get() == myGen) onDisconnected(reason.ifBlank { "closed($code)" })
+                }
+                scheduleReconnect(myGen)
             }
         })
     }
 
-    private fun scheduleReconnect() {
-        if (!shouldRun) return
+    private fun scheduleReconnect(expectedGen: Long) {
+        if (!shouldRun || socketGen.get() != expectedGen) return
         val delay = reconnectDelayMs
         reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(8000L)
-        handler.postDelayed({ openSocket() }, delay)
+        reconnectRunnable?.let { handler.removeCallbacks(it) }
+        val r = Runnable {
+            reconnectRunnable = null
+            if (shouldRun && socketGen.get() == expectedGen) {
+                openSocket()
+            }
+        }
+        reconnectRunnable = r
+        handler.postDelayed(r, delay)
     }
 
     private fun cancelAllWatchdogs() {

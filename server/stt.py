@@ -17,12 +17,18 @@ log = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 CLOSING_PHRASES = ("send it", "that's it", "submit it")
 CANCEL_PHRASES = ("cancel it", "cancel that", "scrap that", "never mind", "cancel")
+DISCARD_KEYWORDS = frozenset({"cancel", "delete_it"})
+PLAYBACK_STOP_PHRASES = frozenset({"stop", "pause", "stop now", "stop please", "pause please", "please stop", "please pause"})
+
+
+def is_playback_stop(text: str) -> bool:
+  return " ".join(text.lower().split()).strip(".,!? ") in PLAYBACK_STOP_PHRASES
 
 
 @dataclass
 class SttResult:
   text: str
-  keyword: str = ""  # "", "send_it", or "cancel"
+  keyword: str = ""  # "", "send_it", "cancel", or "delete_it"
   duration_ms: float = 0.0
   engine: str = "stub"
   raw_streaming_text: str = ""
@@ -42,6 +48,8 @@ def strip_trailing_control_phrase(text: str) -> tuple[str, str]:
   if not raw:
     return "", ""
   lower = raw.lower().rstrip(".,!? ")
+  if lower == "delete it" or lower.endswith(" delete it"):
+    return "", "delete_it"
   for phrase in CANCEL_PHRASES:
     if lower == phrase or lower.endswith(" " + phrase):
       if lower == phrase:
@@ -100,6 +108,9 @@ class SherpaSttSession:
     self._second_pass = second_pass
     self._lock = threading.Lock()
     self._last_text = ""
+    self._samples_received = 0
+    self._last_text_change = 0
+    self._last_delete_check = ""
     self._pcm_buf = bytearray()
 
   def accept_pcm16(self, pcm_bytes: bytes) -> None:
@@ -111,19 +122,59 @@ class SherpaSttSession:
     chunk = pcm_bytes[:even_len]
     samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
     with self._lock:
-      self._pcm_buf.extend(chunk)
+      self._samples_received += len(samples)
+      if self._second_pass is not None:
+        self._pcm_buf.extend(chunk)
       self._stream.accept_waveform(self._sample_rate, samples)
       while self._recognizer.is_ready(self._stream):  # type: ignore[attr-defined]
         self._recognizer.decode_stream(self._stream)  # type: ignore[attr-defined]
-      self._last_text = self._recognizer.get_result(self._stream).strip()  # type: ignore[attr-defined]
+      text = self._recognizer.get_result(self._stream).strip()  # type: ignore[attr-defined]
+      if text != self._last_text:
+        self._last_text = text
+        self._last_text_change = self._samples_received
 
   def get_partial(self) -> str:
     with self._lock:
       return _normalize_transcript(self._last_text)
 
   def detect_control_keyword(self) -> str:
-    _, kw = strip_trailing_control_phrase(self.get_partial())
-    return kw
+    with self._lock:
+      text = self._last_text
+      _, kw = strip_trailing_control_phrase(text)
+      if kw in {"cancel", "send_it", "delete_it"}:
+        # Require the phrase to settle at an endpoint so partial utterances like
+        # "Cancel the worker" or "Send it to my email" never fire mid-sentence.
+        if self._samples_received - self._last_text_change < self._sample_rate * 0.4:
+          return ""
+        if not self._recognizer.is_endpoint(self._stream):  # type: ignore[attr-defined]
+          return ""
+        return kw
+      if text.lower().rstrip(".,!? ").split()[-1:] != ["it"]:
+        return ""
+      # Require the phrase to settle, including when a long capture trips
+      # Zipformer's duration-based endpoint.
+      if self._samples_received - self._last_text_change < self._sample_rate * 0.4:
+        return ""
+      if not self._recognizer.is_endpoint(self._stream):  # type: ignore[attr-defined]
+        return ""
+      if self._second_pass is None or not self._second_pass.ready or text == self._last_delete_check:
+        return ""
+      self._last_delete_check = text
+      # Zipformer can hear "delete it" as "to lead it". Confirm ambiguous
+      # endings using only the tail, even when the draft is several minutes.
+      tail = bytes(self._pcm_buf[-4 * self._sample_rate * 2 :])
+    verified = self._second_pass.transcribe_pcm16(tail, self._sample_rate)
+    _, kw = strip_trailing_control_phrase(verified)
+    return "delete_it" if kw == "delete_it" else ""
+
+  def take_endpoint_text(self) -> str | None:
+    with self._lock:
+      if not self._recognizer.is_endpoint(self._stream):  # type: ignore[attr-defined]
+        return None
+      text = self._last_text
+      self._recognizer.reset(self._stream)  # type: ignore[attr-defined]
+      self._last_text = ""
+      return text
 
   def finalize(self) -> SttResult:
     t0 = time.monotonic()
@@ -143,7 +194,7 @@ class SherpaSttSession:
     if (
       self._second_pass is not None
       and self._second_pass.ready
-      and kw != "cancel"
+      and kw not in DISCARD_KEYWORDS
       and len(pcm_copy) >= self._sample_rate // 2  # >= ~250ms audio
     ):
       t1 = time.monotonic()
@@ -152,7 +203,7 @@ class SherpaSttSession:
       if p2_text:
         p2_cleaned, p2_kw = strip_trailing_control_phrase(p2_text)
         return SttResult(
-          text=p2_cleaned or cleaned,
+          text=p2_cleaned if p2_kw in DISCARD_KEYWORDS else p2_cleaned or cleaned,
           keyword=p2_kw or kw,
           duration_ms=first_pass_ms + p2_ms,
           engine="zipformer+parakeet",
@@ -340,7 +391,7 @@ class StreamingSttEngine:
         "provider": "cpu",
         "enable_endpoint_detection": True,
         "rule1_min_trailing_silence": 2.4,
-        "rule2_min_trailing_silence": 1.2,
+        "rule2_min_trailing_silence": 0.55,
         "rule3_min_utterance_length": 20.0,
       }
       if self.hotwords_path and self.hotwords_path.is_file() and self.hotwords_path.stat().st_size > 0:
@@ -382,6 +433,11 @@ class StreamingSttEngine:
     if rec is None:
       return StubSttSession()
     return SherpaSttSession(rec, second_pass=self.second_pass)
+
+  def create_playback_session(self) -> SherpaSttSession | None:
+    with self._lock:
+      rec = self._recognizer
+    return SherpaSttSession(rec) if rec is not None else None
 
   def transcribe_pcm16(self, pcm_bytes: bytes) -> SttResult:
     session = self.create_session()
